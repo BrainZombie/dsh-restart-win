@@ -684,7 +684,11 @@ PROBES['F-15'] = [
 ];
 PROBES['F-16'] = [eng(/\$dumpOk = \$null/), eng(/\$dumpOk = \$false/), eng(/\$dumpOk = \$true/), eng(/if \(\$dumpOk -eq \$false\)/)];
 PROBES['F-17'] = [eng(/Test-StopPermission \$permPid/), eng(/Test-StopPermission \$permPid[\s\S]*Invoke-DeepVerifyWithRetry/, { note: 'elevation gate before the 60s deep verification (desktop: main pid)' })];
-PROBES['F-18'] = [eng(/if \(-not \$dv\) \{ Add-Step 'deep-verify' '验证被跳过（找不到 dsh 本体）' 'warn' \}/)];
+PROBES['F-18'] = [
+    { file: ENGINE, inFunction: 'Test-DeepVerify', has: /找不到 dsh 本体（lib\/bin\.js）.*fail-closed/ },
+    { file: ENGINE, inFunction: 'Test-DeepVerify', has: /reason = 'dsh-entry-missing'; retryable = \$false/ },
+    eng(/if \(-not \$dv -or -not \$dv\.ok\)[\s\S]{0,400}Write-Terminal 'verify-failed' 4/),
+];
 PROBES['F-19'] = [eng(/Write-Terminal 'verify-required' 10/)];
 PROBES['F-20'] = [eng(/\$envPlan = Get-RegistryEnvironmentBlock/), eng(/-DryRun 不做副作用/)];
 PROBES['F-21'] = [eng(/Test-LaunchPrereq \$launch\.raw \$launch\.cwd/), eng(/Test-LaunchPrereq[\s\S]*Stop-DshInstance \$script:TargetPid \$GraceSec/, { note: 'launch prerequisites are checked before the host is stopped' })];

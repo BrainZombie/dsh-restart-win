@@ -2,7 +2,7 @@
 
 **Windows 专用、先验证后停机的 DSH 宿主重启引擎。** 它先在一个临时 home + 空闲端口上真启一个一次性实例，证明这次的配置组合能起得来，才允许碰正在服务的那个实例；停机由计划任务或分离进程执行，宿主死掉不会带走执行者。
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2 · MIT
 
 [English](README.md) | 中文
 
@@ -62,8 +62,8 @@
 |---|---|---|
 | 操作系统 | Windows 10 / 11 | 引擎只面向 Windows；在其它平台上没有可用的 PowerShell，工具会直接报错 |
 | PowerShell | `pwsh` 7.4+ | 验证型重启需要 `Start-Process -Environment`。只有 5.1 时，`-Status`/`-DryRun`/`-Stop`/`-Start`/`-Fast` 可用，需要深度验证的动作会以退出码 2 `engine-requires-pwsh` 在停机前中止 |
-| Node.js | ≥ 20 | 宿主自身的运行环境；分离执行器 `lib/delayed-spawn.mjs` 也用宿主同款 `node` 拉起 |
-| DSH | 0.2.x（`>=0.2.1-rc.1 <0.3.0-0`） | 见 `package.json` 的 `dsh.compatibility` |
+| Node.js | ≥ 20 | 插件本身要求 Node ≥ 20，分离执行器 `lib/delayed-spawn.mjs` 也沿用宿主的 `node`。DSH Desktop 0.3.0-rc.2 自带 Node 24.22.3（运行时要求 `^24.22.3 \|\| >=26.13.1`），且不再有 `resources/runtime/bin/node.exe`（只有 `node\node.cmd`） |
+| DSH | 0.2.x 与 0.3.0-rc.2（`>=0.2.1-rc.1 <0.3.0-0 \|\| 0.3.0-rc.2`） | 见 `package.json` 的 `dsh.compatibility`；不宣称兼容其它 0.3.x 版本 |
 | 权限 | 能终止宿主进程 | 同一个用户启动的宿主通常无需提权；计划任务按 `HighestAvailable` 注册 |
 
 ---
@@ -135,6 +135,8 @@ pwsh -NoProfile -File .\install.ps1 -Profile web
 
 `install.ps1` **不会**替你重启宿主。
 
+配套的 `scripts\dsh-plugin-install.ps1` 修复路径完整重建共享投影时预算不少于 10 分钟，`-CheckShadowed` 在 `Set-StrictMode` 下不再因缺失 JSON 字段抛错，自定义的 `-DshHome` / `-Profile` / `-StateDir` / `-Report` 会贯通到引擎与报告文件。
+
 ### 4.4 重启宿主（由你本人执行）
 
 新的工具面要等宿主重新启动后才会注册。重启这一步请你自己完成：在会话里触发一次重启，或关掉宿主再启动。
@@ -190,6 +192,8 @@ dsh-restart-win -Record -RecordCommand '"C:\<app>\DeepSeek Harness.exe"' -Record
 ```
 
 桌面版上的 `-Preflight` 直接以 Node 模式起 Electron 宿主入口（隔离 home），不碰正在运行的 App，验证的是同一套插件栈。
+
+DSH Desktop 0.3.0-rc.2 的带鉴权宿主（`dsh-desktop-host`）启动前需要父进程通过 IPC 完成 `desktop-auth` 握手；裸 Node 模式拉起会直接以退出码 0 退出且不起宿主。握手版本取自 `desktop-runtime.json` 的 `release.hostProtocolVersion`（0.3.0-rc.2 为 5）。协议 ≥ 5 的深度验证改走 Node IPC 助手 `lib/desktop-verify.mjs` 完成握手；0.2 仍保留旧的直接拉起路径。鉴权密钥只通过 IPC 通道传递，不进入 argv、环境变量、日志或结果文件。
 
 有运行实例的桌面版重启在**碰旧实例之前**还有两道检查：`gui-smoke` 用临时 `--user-data-dir` 真起一次
 Electron **主进程**（只验隔离宿主入口，证明不了壳自己的启动期校验能过），要求它拉起宿主；随后
@@ -266,6 +270,8 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 ### 4.8 两种安装布局：`app.asar` 与解包后的 `resources\app`
 
 有些补丁/bridge 工具会把 `resources\app.asar` 解成真实目录 `resources\app\dsh`。引擎两种都认：先看 asar 文件，没有再找 `resources\app\dsh`，发现、深度验证、共享投影重建都按实际存在的那一种走。`-Status` 在两种布局下都能报出实例；不会再因为「app.asar 不存在」就判定桌面运行时缺失。
+
+`-RepairSharedScope`（拉起桌面版前也会自动执行）按 `dsh/desktop-runtime.json` 里的 `sha256` 清单从 asar 或解包目录重建 `<DSH_HOME>\profiles\node_modules`：逐文件比对**内容**而不只看大小，改动原子写入，陈旧/多余文件移入隔离备份目录而不是直接删除；清单或源文件缺失、读取或写入出错一律 fail-closed；`-DryRun` 只报告计划、不写盘。
 
 ## 5. 五个工具
 
@@ -432,12 +438,12 @@ dsh-restart-win -DryRun
 |---|---|---|
 | `-Status` | — | 只读状态 |
 | `-DryRun` | — | 演练，不做副作用 |
-| `-Start` | — | 只拉起（冷启动），不写续跑通知 |
+| `-Start` | — | 只拉起（冷启动），不写续跑通知；已有运行实例时绝不停掉它 |
 | `-Stop` | — | 只停机（不与 `-Start` 同用） |
 | `-Json` | — | stdout 输出单个 JSON 对象 |
 | `-Fast` | — | 跳过深度验证 |
 | `-SkipGuiProbe` | — | 跳过停机前的主进程冒烟（gui-smoke）；只跳过检查，不改变真实拉起环境 |
-| `-ForceUnverified` | — | 与 `-Fast` 同用，显式接受未验证停机 |
+| `-ForceUnverified` | — | 与 `-Fast` 同用，显式接受未验证停机；完整重启所需的验证跑不了时，这是唯一的人工覆盖 |
 | `-VerifyOnly` | — | 只跑深度验证 |
 | `-Preflight` | — | 与 `-VerifyOnly` 等价 |
 | `-Record` | — | 写启动档案 |
@@ -449,7 +455,7 @@ dsh-restart-win -DryRun
 | `-NoWait` | — | 收尾不停留：跳过等新 boot token 的 20 s，只做一次非阻塞扫描 |
 | `-Profile` | string | DSH profile（默认 `web`） |
 | `-HostKind` | `auto` / `web` / `desktop` | 宿主形态；`auto` 检测 DSH Desktop，否则按 `dsh web` |
-| `-RepairSharedScope` | — | 从已安装的 `app.asar` 重建 `<DSH_HOME>\profiles\node_modules`（桌面宿主解析 `@deepseek-ai/*` 用的基础包投影）后退出。App 打不开、崩溃日志里基础包全是 `ERR_MODULE_NOT_FOUND` 时用它。加 `-DryRun` 只报源布局与当前文件数，**不写盘** |
+| `-RepairSharedScope` | — | 从已安装的 `app.asar` 或解包的 `dsh` 目录重建 `<DSH_HOME>\profiles\node_modules`（桌面宿主解析 `@deepseek-ai/*` 用的基础包投影）后退出。每个文件按 `dsh/desktop-runtime.json` 的 sha256 清单校验并比对内容（不只看大小）；改动原子写入，陈旧/多余文件隔离到备份目录而不是删除，清单/源缺失或写入出错 fail-closed。加 `-DryRun` 不写盘 |
 | `-CheckShadowed` | — | 把 profile 里版本与 App 自带不一致的 `@deepseek-ai/*` 移进 `.stale-packages`（这类遮蔽会让 `settings` 服务起不来：App 报 *Web RPC failed*，6 个插件一直 pending） |
 | `-Port` | int | 宿主端口（默认 `3080`，同时决定互斥体名） |
 | `-BindHost` | string | 探针地址（默认 `127.0.0.1`）。它**不影响**宿主监听地址，见 §8 |
@@ -463,6 +469,8 @@ dsh-restart-win -DryRun
 | `-TaskName` | string | 计划任务名（默认 `DSH Restart`） |
 | `-VerifyTempRoot` | path | 隔离验证实例的临时根（默认 `%TEMP%`） |
 | `-DoNotTouchDshHome` | — | 兼容保留的开关：引擎里没有任何分支消费它，行为等于不写 |
+
+`-Start` 只负责拉起：已有运行中的实例时原样保留、不停机也不重复启动。完整重启在所需验证无法执行时 fail-closed，唯一绕过方式是显式同时给出 `-Fast -ForceUnverified`。停机前引擎会重新核对目标进程身份（新取的 pid、启动时间与父链），避免验证期间 pid 复用被误杀。
 
 ---
 
@@ -727,7 +735,9 @@ CLI 直接跑（`dsh-restart-win -Start`）时每一行阶段输出都会实时�
 
 **App 报「应用无法启动 / Web RPC failed」，但宿主其实在监听。** 装第三方插件时 pnpm 可能把旧版 `@deepseek-ai/dsh-settings`（或其它基础包）提升到 profile 的 `node_modules`，遮蔽 App 自带版本；`settings` 服务因此永远不注册，欢迎窗口的 RPC 失败。执行 `dsh-restart-win -CheckShadowed`（引擎在每次拉起前也会自动检查，把旧版本移进 `.stale-packages`）。
 
-**App 完全打不开，宿主崩溃日志里基础包全是 `ERR_MODULE_NOT_FOUND`。** 桌面宿主从 `<DSH_HOME>\profiles\node_modules` 解析 `@deepseek-ai/*`（那是 `app.asar\dsh\node_modules` 的投影），profile 里跑一次 `pnpm install` 可能把它清掉。执行 `dsh-restart-win -RepairSharedScope` 从已安装的 `app.asar` 重建；引擎在拉起 App 前也会自动修一次。全新空白 profile 也会复现，所以这不是 profile 损坏。
+**App 完全打不开，宿主崩溃日志里基础包全是 `ERR_MODULE_NOT_FOUND`。** 桌面宿主从 `<DSH_HOME>\profiles\node_modules` 解析 `@deepseek-ai/*`（那是已安装 `app.asar` 或解包 `resources\app\dsh` 的投影），profile 里跑一次 `pnpm install` 可能把它清掉，或留下新旧混用的文件。执行 `dsh-restart-win -RepairSharedScope`：按 `dsh/desktop-runtime.json` 的 sha256 清单重建投影，比对文件内容（不只看大小），原子写入，陈旧/多余文件移入隔离备份而不是直接删除，清单/源缺失或出错 fail-closed；`-DryRun` 不写盘。引擎在拉起 App 前也会自动修一次。全新空白 profile 也会复现，所以这不是 profile 损坏。
+
+**DSH Desktop 0.3.0-rc.2：拉起后立即以退出码 0 退出、没有任何日志。** 0.3 的桌面宿主（`dsh-desktop-host`）需要父进程通过 IPC 完成 `desktop-auth` 握手；裸 Node 模式拉起会正常退出、不起宿主。深度验证已通过 `lib/desktop-verify.mjs` 处理；不要改用手工直接启动宿主入口。
 
 | 现象 / 退出码 | 原因 | 处理 |
 |---|---|---|

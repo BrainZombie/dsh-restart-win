@@ -1,5 +1,22 @@
 # 变更记录
 
+## 0.6.11 — DSH 0.3.0-rc.2 适配与共享投影修复
+
+2026-12-15。适配 DSH 0.3.0-rc.2 桌面的带鉴权宿主，修掉共享投影重建只看文件大小导致的「新旧文件混用」，补上启停安全边界。
+
+### 根因
+
+1. **0.3 桌面宿主需要父进程 IPC 鉴权。** `dsh-desktop-host` 启动前要求父进程完成 `desktop-auth` 握手（`desktop-runtime.json` 的 `release.hostProtocolVersion` 5）；裸 Node 模式拉起宿主入口会直接以退出码 0 退出，不进入宿主服务，旧验证路径无法建立真实实例。
+2. **共享投影按大小跳过导致新旧混用。** 重建 `<DSH_HOME>\profiles\node_modules` 时旧实现仅凭文件大小相同就跳过，0.3 升级后同名同尺寸但内容不同的文件留在原处，宿主加载到旧文件，出现基础包 `ERR_MODULE_NOT_FOUND` 或行为不一致。
+
+### 修法
+
+- **0.3 深度验证**：新增 `lib/desktop-verify.mjs` Node IPC 助手，协议 ≥ 5 时由其完成 `desktop-auth` 握手；0.2 保留旧的直接路径。鉴权密钥只走 IPC，不进 argv、环境变量、日志或结果文件。
+- **共享投影重建**（`-RepairSharedScope` 与拉起前自动修复）：按 `dsh/desktop-runtime.json` 的 sha256 清单校验，比对文件内容而非大小，改动原子写入，陈旧/多余文件隔离到备份目录而不是直接删除，清单/源缺失或读写失败 fail-closed；同时支持 asar 与解包布局，`-DryRun` 不写盘。
+- **启停安全**：`-Start` 永不停掉已运行的实例；完整重启在必需验证无法执行时 fail-closed，唯一人工覆盖仍是显式 `-Fast -ForceUnverified`；停机前重新核对目标进程身份（pid、启动时间、父链）。
+- **安装/修复工具**：`dsh-plugin-install.ps1` 的投影重建预算不少于 10 分钟；`-CheckShadowed` 在 StrictMode 下安全读取缺失 JSON 字段；`-DshHome` / `-Profile` / `-StateDir` / `-Report` 贯通到引擎与报告。
+- **兼容元数据**：`package.json` 版本升至 0.6.11，`engines.dsh` 与 `dsh.compatibility.dsh` 同为 `>=0.2.1-rc.1 <0.3.0-0 || 0.3.0-rc.2`；README 补充桌面 0.3 自带 Node 24.22.3（无 `resources/runtime/bin/node.exe`，只有 `node\node.cmd`）及鉴权验证说明。
+
 ## 0.6.10 — 真实拉起不再被「置空」的 ELECTRON_RUN_AS_NODE 拖进 Node 模式
 
 2026-11-28。修的是 0.6.9 引入的回归：**所有真实重启都会 `ready-failed:exited`**，而 `-VerifyOnly` 全绿。

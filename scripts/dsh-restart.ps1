@@ -1989,7 +1989,10 @@ function Test-DeepVerify {
     $err = Join-Path $v 'boot.err'
     # 直接用 dsh 本体 argv 启动，避免套 cmd/pnpm 两层带来的端口/形状误判
     $dshBin = Get-DshEntry
-    if (-not $dshBin) { Add-Step 'deep-verify' '找不到 dsh 本体（lib/bin.js），跳过深度验证' 'warn'; return $null }
+    if (-not $dshBin) {
+      Add-Step 'deep-verify' '找不到 dsh 本体（lib/bin.js）→ 无法执行深度验证（fail-closed，不视为通过）' 'fail'
+      return [pscustomobject]@{ ok = $false; reason = 'dsh-entry-missing'; retryable = $false }
+    }
     # 临时实例必须自证清白：DSH_UC_PROFILE_NODE_MODULES 显式指向它**自己**的 profile
     # node_modules，否则会继承真实 home 的那份，让更新器把真实 profiles 当成自己的根。
     $env2 = @{ DSH_HOME = $v; DSH_UC_PROFILE_NODE_MODULES = $vNm }
@@ -3145,9 +3148,370 @@ function Read-AsarIndex([string]$AsarPath) {
   } finally { $fs.Dispose() }
 }
 
+function Test-SameFileContent {
+  <#
+    逐字节比较两个文件；大小相同但内容不同（升级后同尺寸的入口/配置）必须判定为不同。
+    读错误与「内容不同」分开：文件缺失/大小不同/内容不同返回 $false；打开或读取失败抛出异常，
+    由调用方计入 Errors（不能让锁住/损坏的文件静默变成「只是不一样」）。
+  #>
+  param([string]$Left, [string]$Right)
+  if (-not (Test-Path -LiteralPath $Left -PathType Leaf) -or -not (Test-Path -LiteralPath $Right -PathType Leaf)) { return $false }
+  $fa = Get-Item -LiteralPath $Left -Force
+  $fb = Get-Item -LiteralPath $Right -Force
+  if ($fa.PSIsContainer -or $fb.PSIsContainer -or $fa.Length -ne $fb.Length) { return $false }
+  $sa = $null
+  $sb = $null
+  try {
+    $sa = [System.IO.File]::OpenRead($Left)
+    $sb = [System.IO.File]::OpenRead($Right)
+    $ba = New-Object byte[] 65536
+    $bb = New-Object byte[] 65536
+    while ($true) {
+      $ra = 0
+      while ($ra -lt $ba.Length) {
+        $n = $sa.Read($ba, $ra, $ba.Length - $ra)
+        if ($n -le 0) { break }
+        $ra += $n
+      }
+      $rb = 0
+      while ($rb -lt $bb.Length) {
+        $n = $sb.Read($bb, $rb, $bb.Length - $rb)
+        if ($n -le 0) { break }
+        $rb += $n
+      }
+      if ($ra -ne $rb) { return $false }
+      if ($ra -eq 0) { return $true }
+      for ($i = 0; $i -lt $ra; $i++) { if ($ba[$i] -ne $bb[$i]) { return $false } }
+    }
+  } finally {
+    if ($null -ne $sb) { try { $sb.Dispose() } catch { } }
+    if ($null -ne $sa) { try { $sa.Dispose() } catch { } }
+  }
+}
+
+function Get-BytesSha256Hex($Bytes) {
+  $arr = $Bytes
+  if ($null -eq $arr) { $arr = New-Object byte[] 0 }
+  $sha = [System.Security.Cryptography.SHA256]::Create()
+  try {
+    $hash = $sha.ComputeHash([byte[]]$arr)
+    return ([System.BitConverter]::ToString($hash).Replace('-', '').ToLowerInvariant())
+  } finally { $sha.Dispose() }
+}
+
+function Get-FileSha256Hex([string]$Path) {
+  $fs = $null
+  $sha = $null
+  try {
+    $fs = [System.IO.File]::Open($Path, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $buf = New-Object byte[] 1048576
+    $sink = New-Object byte[] 1048576
+    while ($true) {
+      $n = $fs.Read($buf, 0, $buf.Length)
+      if ($n -le 0) { break }
+      [void]$sha.TransformBlock($buf, 0, $n, $sink, 0)
+    }
+    [void]$sha.TransformFinalBlock($buf, 0, 0)
+    return ([System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant())
+  } finally {
+    if ($null -ne $sha) { try { $sha.Dispose() } catch { } }
+    if ($null -ne $fs) { try { $fs.Dispose() } catch { } }
+  }
+}
+
+function Write-Utf8Atomic([string]$Path, [string]$Text) {
+  $dir = Split-Path -Path $Path -Parent
+  if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  $tmp = $Path + '.dsh-restart-tmp-' + [guid]::NewGuid().ToString('N')
+  try {
+    [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Write-BytesAtomic([string]$Path, [byte[]]$Bytes) {
+  $dir = Split-Path -Path $Path -Parent
+  if ($dir -and -not (Test-Path -LiteralPath $dir -PathType Container)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
+  $tmp = $Path + '.dsh-restart-tmp-' + [guid]::NewGuid().ToString('N')
+  try {
+    [System.IO.File]::WriteAllBytes($tmp, $Bytes)
+    Move-Item -LiteralPath $tmp -Destination $Path -Force -ErrorAction Stop
+  } finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Test-PathUnderRoot([string]$RootFull, [string]$FullPath) {
+  $root = [System.IO.Path]::GetFullPath($RootFull).TrimEnd('\', '/')
+  $full = [System.IO.Path]::GetFullPath($FullPath)
+  if ($full.Equals($root, [System.StringComparison]::OrdinalIgnoreCase)) { return $true }
+  return $full.StartsWith($root + '\', [System.StringComparison]::OrdinalIgnoreCase)
+}
+
+function Get-SharedScopeMarkerPath([string]$Root = '') {
+  if (-not $Root) { $Root = Get-SharedScopePath }
+  return (Join-Path $Root '.dsh-restart-projection.json')
+}
+
+function Read-DesktopRuntimeManifestRaw($Paths) {
+  if (-not $Paths) { throw 'desktop paths missing' }
+  $asarPath = [string]$Paths.asar
+  if ($asarPath -and (Test-Path -LiteralPath $asarPath -PathType Leaf)) {
+    $idx = Read-AsarIndex $asarPath
+    $filesNode = Get-JsonField $idx.Index 'files'
+    $dshNode = Get-JsonField $filesNode 'dsh'
+    $dshFiles = Get-JsonField $dshNode 'files'
+    $ent = Get-JsonField $dshFiles 'desktop-runtime.json'
+    if ($null -eq $ent) {
+      return [pscustomobject]@{ Present = $false; Layout = 'asar'; SourcePath = $asarPath; EntryPath = 'dsh/desktop-runtime.json'; RawBytes = $null; RawText = ''; ManifestHash = ''; AsarIndex = $idx }
+    }
+    if ($ent.PSObject.Properties['files']) { throw 'desktop-runtime.json 在 asar 中是目录' }
+    if ($ent.PSObject.Properties['link']) { throw 'desktop-runtime.json 在 asar 中是链接' }
+    $size = 0
+    if ($ent.PSObject.Properties['size']) { $size = [int64]$ent.size }
+    if ($size -le 0) { throw 'desktop-runtime.json 为空' }
+    if ($size -gt 134217728) { throw ('desktop-runtime.json 过大：' + $size) }
+    $offset = 0
+    if ($ent.PSObject.Properties['offset']) { $offset = [int64]$ent.offset }
+    $buf = New-Object byte[] ([int]$size)
+    $fs = [System.IO.File]::OpenRead($asarPath)
+    try {
+      [void]$fs.Seek([int64]$idx.DataStart + $offset, [System.IO.SeekOrigin]::Begin)
+      $read = 0
+      while ($read -lt $size) {
+        $want = [int][Math]::Min($size - $read, 1048576)
+        $n = $fs.Read($buf, $read, $want)
+        if ($n -le 0) { break }
+        $read += $n
+      }
+      if ($read -ne $size) { throw ("desktop-runtime.json short read: $read/$size") }
+    } finally { $fs.Dispose() }
+    $hex = Get-BytesSha256Hex $buf
+    $text = [System.Text.Encoding]::UTF8.GetString($buf)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    return [pscustomobject]@{ Present = $true; Layout = 'asar'; SourcePath = $asarPath; EntryPath = 'dsh/desktop-runtime.json'; RawBytes = $buf; RawText = $text; ManifestHash = $hex; AsarIndex = $idx }
+  }
+  if ($Paths.layout -eq 'unpacked' -and $Paths.runtimeDir) {
+    $manifestPath = Join-Path ([string]$Paths.runtimeDir) 'desktop-runtime.json'
+    if (-not (Test-Path -LiteralPath $manifestPath -PathType Leaf)) {
+      return [pscustomobject]@{ Present = $false; Layout = 'unpacked'; SourcePath = $manifestPath; EntryPath = 'desktop-runtime.json'; RawBytes = $null; RawText = ''; ManifestHash = ''; AsarIndex = $null }
+    }
+    $buf = [System.IO.File]::ReadAllBytes($manifestPath)
+    if ($buf.Length -le 0) { throw 'desktop-runtime.json 为空' }
+    $hex = Get-BytesSha256Hex $buf
+    $text = [System.Text.Encoding]::UTF8.GetString($buf)
+    if ($text.Length -gt 0 -and $text[0] -eq [char]0xFEFF) { $text = $text.Substring(1) }
+    return [pscustomobject]@{ Present = $true; Layout = 'unpacked'; SourcePath = $manifestPath; EntryPath = 'desktop-runtime.json'; RawBytes = $buf; RawText = $text; ManifestHash = $hex; AsarIndex = $null }
+  }
+  return [pscustomobject]@{ Present = $false; Layout = [string]$Paths.layout; SourcePath = ''; EntryPath = ''; RawBytes = $null; RawText = ''; ManifestHash = ''; AsarIndex = $null }
+}
+
+function Get-ManifestReleaseMeta([string]$RawText) {
+  $meta = [ordered]@{ Ok = $true; Version = ''; HostProtocolVersion = 0; HasHostProtocolVersion = $false; Error = '' }
+  if ([string]::IsNullOrWhiteSpace($RawText)) {
+    $meta.Ok = $false
+    $meta.Error = 'manifest 为空'
+    return [pscustomobject]$meta
+  }
+  $useRelease = $null
+  $m = [regex]::Match($RawText, '"release"\s*:\s*\{([^{}]*)\}', [System.Text.RegularExpressions.RegexOptions]::Singleline)
+  if ($m.Success) {
+    $body = $m.Groups[1].Value
+    $ver = [regex]::Match($body, '"version"\s*:\s*"((?:\\.|[^"\\])*)"')
+    if ($ver.Success) { $meta.Version = $ver.Groups[1].Value }
+    $hp = [regex]::Match($body, '"hostProtocolVersion"\s*:\s*([^,\s}]+)')
+    if ($hp.Success) {
+      $raw = $hp.Groups[1].Value.Trim()
+      $num = 0
+      if ($raw -match '^\d+$' -and [int]::TryParse($raw, [ref]$num)) {
+        $meta.HostProtocolVersion = [int]$num
+        $meta.HasHostProtocolVersion = $true
+      } else {
+        $meta.Ok = $false
+        $meta.Error = ('release.hostProtocolVersion 非法: ' + $raw)
+      }
+    }
+    return [pscustomobject]$meta
+  }
+  try {
+    $useRelease = $RawText | ConvertFrom-Json
+  } catch {
+    $meta.Ok = $false
+    $meta.Error = ('manifest JSON 解析失败: ' + $_.Exception.Message.Split([char]10)[0])
+    return [pscustomobject]$meta
+  }
+  $rel = Get-JsonField $useRelease 'release'
+  if ($rel) {
+    $v = Get-JsonField $rel 'version'
+    if ($null -ne $v) { $meta.Version = [string]$v }
+    $hp = Get-JsonField $rel 'hostProtocolVersion'
+    if ($null -ne $hp) {
+      $num = 0
+      if ($null -ne $hp -and $hp -isnot [string] -and $hp -isnot [bool] -and [int]::TryParse([string]$hp, [ref]$num) -and $num -ge 0) {
+        $meta.HostProtocolVersion = [int]$num
+        $meta.HasHostProtocolVersion = $true
+      } else {
+        $meta.Ok = $false
+        $meta.Error = ('release.hostProtocolVersion 非法: ' + [string]$hp)
+      }
+    }
+  }
+  return [pscustomobject]$meta
+}
+
+function Get-DesktopRuntimeManifestMeta($Paths) {
+  $raw = Read-DesktopRuntimeManifestRaw $Paths
+  if (-not $raw.Present) {
+    return [pscustomobject]@{ Present = $false; Layout = $raw.Layout; ManifestHash = ''; RuntimeVersion = ''; HostProtocolVersion = 0; HasHostProtocolVersion = $false; Invalid = $false; Error = ''; AsarIndex = $raw.AsarIndex }
+  }
+  $rel = Get-ManifestReleaseMeta $raw.RawText
+  return [pscustomobject]@{
+    Present               = $true
+    Layout                = $raw.Layout
+    ManifestHash          = $raw.ManifestHash
+    RuntimeVersion        = [string]$rel.Version
+    HostProtocolVersion   = [int]$rel.HostProtocolVersion
+    HasHostProtocolVersion = [bool]$rel.HasHostProtocolVersion
+    Invalid               = (-not $rel.Ok)
+    Error                 = [string]$rel.Error
+    AsarIndex             = $raw.AsarIndex
+  }
+}
+
+function Read-DesktopRuntimeManifest($Paths) {
+  $raw = Read-DesktopRuntimeManifestRaw $Paths
+  if (-not $raw.Present) {
+    return [pscustomobject]@{ Present = $false; Layout = $raw.Layout; ManifestHash = ''; RuntimeVersion = ''; HostProtocolVersion = 0; Files = @(); AllCount = 0; AsarIndex = $raw.AsarIndex }
+  }
+  try {
+    $obj = $raw.RawText | ConvertFrom-Json
+  } catch {
+    throw ('manifest JSON 解析失败: ' + $_.Exception.Message.Split([char]10)[0])
+  }
+  if ($null -eq $obj) { throw 'manifest JSON 为空' }
+  $schema = Get-JsonField $obj 'schemaVersion'
+  if ($null -ne $schema) {
+    $si = 0
+    if ([string]$schema -notmatch '^\d+$' -or -not [int]::TryParse([string]$schema, [ref]$si) -or $si -lt 1) { throw ('manifest schemaVersion 非法: ' + [string]$schema) }
+  }
+  $filesRaw = Get-JsonField $obj 'files'
+  if ($null -eq $filesRaw) { throw 'manifest 缺少 files[]' }
+  $arr = @($filesRaw)
+  if ($arr.Count -eq 0) { throw 'manifest files[] 为空' }
+  $relMeta = Get-ManifestReleaseMeta $raw.RawText
+  if (-not $relMeta.Ok) { throw $relMeta.Error }
+  $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $projected = New-Object System.Collections.ArrayList
+  $allCount = 0
+  foreach ($f in $arr) {
+    if ($null -eq $f) { throw 'manifest files[] 含空项' }
+    $pathRaw = Get-JsonField $f 'path'
+    if ($null -eq $pathRaw) { throw 'manifest files[] 项缺少 path' }
+    $norm = ([string]$pathRaw).Replace('\', '/')
+    if (-not $norm) { throw 'manifest files[] path 为空' }
+    if ($norm.StartsWith('/') -or $norm -match '^[A-Za-z]:' -or $norm -match '[\x00-\x1f]') { throw ('manifest path 非法: ' + [string]$pathRaw) }
+    $segs = @($norm.Split('/'))
+    foreach ($seg in $segs) {
+      if ($seg -eq '' -or $seg -eq '.' -or $seg -eq '..') { throw ('manifest path 含非法段: ' + [string]$pathRaw) }
+      if ($seg.IndexOf(':') -ge 0) { throw ('manifest path 含非法字符: ' + [string]$pathRaw) }
+      if ($seg.IndexOfAny([System.IO.Path]::GetInvalidFileNameChars()) -ge 0) { throw ('manifest path 含非法字符: ' + [string]$pathRaw) }
+    }
+    if (-not $seen.Add($norm)) { throw ('manifest path 重复: ' + [string]$pathRaw) }
+    $bytesRaw = Get-JsonField $f 'bytes'
+    if ($null -eq $bytesRaw -or $bytesRaw -is [string] -or $bytesRaw -is [bool]) { throw ('manifest bytes 非法: ' + [string]$pathRaw) }
+    $bytes = -1
+    try { $bytes = [int64]$bytesRaw } catch { throw ('manifest bytes 非法: ' + [string]$pathRaw) }
+    if ($bytes -lt 0) { throw ('manifest bytes 非法: ' + [string]$pathRaw) }
+    $shaRaw = Get-JsonField $f 'sha256'
+    if ($null -eq $shaRaw) { throw ('manifest 缺少 sha256: ' + [string]$pathRaw) }
+    $sha = ([string]$shaRaw).Trim().ToLowerInvariant()
+    if ($sha -notmatch '^[0-9a-f]{64}$') { throw ('manifest sha256 非法: ' + [string]$pathRaw) }
+    $allCount++
+    if ($norm -match '(?i)^node_modules/') {
+      $relPath = $norm.Substring('node_modules/'.Length)
+      if (-not $relPath) { throw ('manifest path 缺少投影相对路径: ' + [string]$pathRaw) }
+      [void]$projected.Add([pscustomobject]@{
+        Path       = $norm
+        RelPath    = $relPath
+        Bytes      = [int64]$bytes
+        Sha256     = $sha
+        Executable = [bool](Get-JsonField $f 'executable')
+      })
+    }
+  }
+  if ($projected.Count -eq 0) { throw 'manifest 中没有任何 node_modules 投影文件' }
+  return [pscustomobject]@{
+    Present             = $true
+    Layout              = $raw.Layout
+    SourcePath          = $raw.SourcePath
+    EntryPath           = $raw.EntryPath
+    ManifestHash        = $raw.ManifestHash
+    RuntimeVersion      = [string]$relMeta.Version
+    HostProtocolVersion = [int]$relMeta.HostProtocolVersion
+    Files               = @($projected.ToArray())
+    AllCount            = $allCount
+    AsarIndex           = $raw.AsarIndex
+  }
+}
+
+function Test-DesktopRuntimeEntry($Paths) {
+  if (-not $Paths) { return $false }
+  $asarPath = [string]$Paths.asar
+  if ($asarPath -and (Test-Path -LiteralPath $asarPath -PathType Leaf)) {
+    try {
+      $idx = Read-AsarIndex $asarPath
+      $node = $idx.Index
+      foreach ($seg in @('files', 'dsh', 'files', 'node_modules', 'files', '@deepseek-ai', 'files', 'dsh-desktop-host', 'files', 'lib', 'files', 'index.js')) {
+        $node = Get-JsonField $node $seg
+        if ($null -eq $node) { return $false }
+      }
+      if ($node.PSObject.Properties['files']) { return $false }
+      if ($node.PSObject.Properties['link']) { return $false }
+      return $true
+    } catch { return $false }
+  }
+  return (Test-Path -LiteralPath ([string]$Paths.entry) -PathType Leaf)
+}
+
+function Test-SharedScopeIntegrity([string]$Exe = '') {
+  <#
+    正常启动用：不逐文件哈希，只比较 marker 里的 runtimeVersion + manifestHash。
+    marker 缺失/不匹配/基础包缺失都需要重建；返回 reason 供日志说明。
+  #>
+  $root = Get-SharedScopePath
+  $base = [ordered]@{ ok = $false; reason = ''; manifestPresent = $false; manifestHash = ''; runtimeVersion = ''; hostProtocolVersion = 0; markerPath = (Get-SharedScopeMarkerPath $root) }
+  if (-not (Test-Path -LiteralPath $root -PathType Container)) { $base.reason = 'projection-missing'; return [pscustomobject]$base }
+  if (-not (Test-SharedScope)) { $base.reason = 'baseline-packages-missing'; return [pscustomobject]$base }
+  if (-not $Exe) { $Exe = Resolve-DesktopAppPath }
+  if (-not $Exe) { $base.reason = 'desktop-app-missing'; return [pscustomobject]$base }
+  $paths = Get-DesktopPaths $Exe
+  $meta = $null
+  try { $meta = Get-DesktopRuntimeManifestMeta $paths } catch { $base.reason = ('manifest-invalid: ' + $_.Exception.Message.Split([char]10)[0]); return [pscustomobject]$base }
+  if ($meta.Invalid) { $base.reason = ('manifest-invalid: ' + $meta.Error); return [pscustomobject]$base }
+  $base.manifestPresent = [bool]$meta.Present
+  $base.manifestHash = [string]$meta.ManifestHash
+  $base.runtimeVersion = [string]$meta.RuntimeVersion
+  $base.hostProtocolVersion = [int]$meta.HostProtocolVersion
+  if (-not $meta.Present) { $base.ok = $true; $base.reason = 'legacy-no-manifest'; return [pscustomobject]$base }
+  $markerPath = [string]$base.markerPath
+  if (-not (Test-Path -LiteralPath $markerPath -PathType Leaf)) { $base.reason = 'marker-missing'; return [pscustomobject]$base }
+  $marker = $null
+  try { $marker = Get-Content -LiteralPath $markerPath -Raw -Encoding UTF8 | ConvertFrom-Json } catch { $base.reason = 'marker-invalid'; return [pscustomobject]$base }
+  $markerHash = ([string](Get-JsonField $marker 'manifestHash')).ToLowerInvariant()
+  $markerVer = [string](Get-JsonField $marker 'runtimeVersion')
+  if (-not $markerHash -or $markerHash -ne ([string]$meta.ManifestHash).ToLowerInvariant()) { $base.reason = 'manifest-changed'; return [pscustomobject]$base }
+  if ($meta.RuntimeVersion -and $markerVer -ne [string]$meta.RuntimeVersion) { $base.reason = 'runtime-version-changed'; return [pscustomobject]$base }
+  $base.ok = $true
+  $base.reason = 'marker-match'
+  return [pscustomobject]$base
+}
+
 function Expand-AsarTree {
-  <# 把 asar 里的一个子树写到磁盘（已存在且大小相同的文件跳过 → 修复可增量、可重入）。 #>
-  param($Node, [string]$RelPath, [string]$OutDir, $Stream, [int64]$DataStart, [string]$UnpackedRoot, [ref]$Stats)
+  <# 旧版无 manifest 的 asar 回退：逐字节比较、原子写（临时文件 + Move-Item -Force），并记录期望路径供隔离清理。 #>
+  param($Node, [string]$RelPath, [string]$OutDir, $Stream, [int64]$DataStart, [string]$UnpackedRoot, [ref]$Stats, $Expected = $null)
   if (-not (Test-Path -LiteralPath $OutDir)) { New-Item -ItemType Directory -Force -Path $OutDir | Out-Null }
   foreach ($prop in $Node.PSObject.Properties) {
     $name = $prop.Name
@@ -3155,34 +3519,58 @@ function Expand-AsarTree {
     $childRel = if ($RelPath) { $RelPath + '/' + $name } else { $name }
     $childOut = Join-Path $OutDir $name
     if ($ent.PSObject.Properties['files']) {
-      Expand-AsarTree -Node $ent.files -RelPath $childRel -OutDir $childOut -Stream $Stream -DataStart $DataStart -UnpackedRoot $UnpackedRoot -Stats $Stats
+      Expand-AsarTree -Node $ent.files -RelPath $childRel -OutDir $childOut -Stream $Stream -DataStart $DataStart -UnpackedRoot $UnpackedRoot -Stats $Stats -Expected $Expected
       continue
     }
     if ($ent.PSObject.Properties['link']) { $Stats.Value.Links++; continue }
+    if ($null -ne $Expected) {
+      $rel = ($childRel -replace '^node_modules[\\/]', '') -replace '/', '\'
+      [void]$Expected.Add($rel)
+    }
     $size = 0
     if ($ent.PSObject.Properties['size']) { $size = [int64]$ent.size }
-    if ((Test-Path -LiteralPath $childOut) -and ((Get-Item -LiteralPath $childOut).Length -eq $size)) { $Stats.Value.Skipped++; continue }
     try {
       if ($ent.PSObject.Properties['unpacked'] -and $ent.unpacked) {
         $src = Join-Path $UnpackedRoot ($childRel -replace '/', '\')
-        if (-not (Test-Path -LiteralPath $src)) { $Stats.Value.Missing++; continue }
-        Copy-Item -LiteralPath $src -Destination $childOut -Force
-        $Stats.Value.Unpacked++
-      } else {
+        if (-not (Test-Path -LiteralPath $src -PathType Leaf)) { $Stats.Value.Missing++; Write-Audit 'warn' "共享投影：源文件缺失 $childRel"; continue }
+        if (Test-Path -LiteralPath $childOut -PathType Leaf) {
+          if (Test-SameFileContent $src $childOut) { $Stats.Value.Skipped++; continue }
+        }
         $parent = Split-Path -Path $childOut -Parent
-        if (-not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        if ($parent -and -not (Test-Path -LiteralPath $parent)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+        $tmp = $childOut + '.dsh-restart-tmp-' + [guid]::NewGuid().ToString('N')
+        try {
+          Copy-Item -LiteralPath $src -Destination $tmp -Force -ErrorAction Stop
+          if (-not (Test-SameFileContent $src $tmp)) { throw 'copied content mismatch' }
+          Move-Item -LiteralPath $tmp -Destination $childOut -Force -ErrorAction Stop
+          $tmp = $null
+          $Stats.Value.Unpacked++
+          $Stats.Value.Bytes += $size
+        } finally {
+          if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+        }
+      } else {
         $Stream.Position = $DataStart + [int64]$ent.offset
-        $buf = New-Object byte[] $size
+        if ($size -gt 0) { $buf = New-Object 'System.Byte[]' ([int]$size) } else { $buf = New-Object byte[] 0 }
         $read = 0
         while ($read -lt $size) {
-          $n = $Stream.Read($buf, $read, [int]($size - $read))
+          $n = $Stream.Read($buf, $read, [int][Math]::Min($size - $read, 1048576))
           if ($n -le 0) { break }
           $read += $n
         }
-        [System.IO.File]::WriteAllBytes($childOut, $buf)
+        if ($read -ne $size) { throw "short read: $read/$size" }
+        $same = $false
+        if (Test-Path -LiteralPath $childOut -PathType Leaf) {
+          $fi = Get-Item -LiteralPath $childOut -Force
+          if ([int64]$fi.Length -eq $size) {
+            if ((Get-FileSha256Hex $childOut) -ieq (Get-BytesSha256Hex $buf)) { $same = $true }
+          }
+        }
+        if ($same) { $Stats.Value.Skipped++; continue }
+        Write-BytesAtomic $childOut $buf
         $Stats.Value.Files++
+        $Stats.Value.Bytes += $size
       }
-      $Stats.Value.Bytes += $size
     } catch {
       $Stats.Value.Errors++
       Write-Audit 'warn' "共享投影：写入失败 $childRel :: $($_.Exception.Message.Split([char]10)[0])"
@@ -3190,50 +3578,458 @@ function Expand-AsarTree {
   }
 }
 
-function Repair-SharedScope {
-  <# 从已安装的 app.asar 重建 <DSH_HOME>\profiles\node_modules。返回 @{ ok; stats; reason }。 #>
-  $exe = Resolve-DesktopAppPath
-  if (-not $exe) { return [pscustomobject]@{ ok = $false; reason = 'desktop-app-missing' } }
-  $paths = Get-DesktopPaths $exe
-  $root = Get-SharedScopePath
-  New-Item -ItemType Directory -Force -Path $root | Out-Null
-  $stats = [pscustomobject]@{ Files = 0; Unpacked = 0; Skipped = 0; Links = 0; Missing = 0; Errors = 0; Bytes = [int64]0 }
-  $stream = $null
-  $sw = [System.Diagnostics.Stopwatch]::StartNew()
-  if (-not (Test-Path -LiteralPath $paths.asar -PathType Leaf)) {
-    # unpacked 布局（bridge/补丁工具把 asar 解开了）：直接复制真实目录，比解 asar 更快
-    $srcNm = Join-Path $paths.runtimeDir 'node_modules'
-    if (-not (Test-Path -LiteralPath $srcNm -PathType Container)) {
-      $sw.Stop()
-      return [pscustomobject]@{ ok = $false; reason = 'desktop-runtime-missing'; stats = $stats }
+function Add-AsarNodeEntries($Node, [string]$Prefix, $Map) {
+  if ($null -eq $Node) { return }
+  foreach ($prop in $Node.PSObject.Properties) {
+    $name = $prop.Name
+    $ent = $prop.Value
+    if ($null -eq $ent) { continue }
+    $rel = if ($Prefix) { $Prefix + '/' + $name } else { $name }
+    if ($ent.PSObject.Properties['files']) {
+      Add-AsarNodeEntries $ent.files $rel $Map
+      continue
     }
-    try {
-      & (Get-SystemTool 'robocopy') $srcNm $root /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 *> $null
-      $stats.Files = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue).Count
-      $stats.Bytes = [int64]((Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue | Measure-Object Length -Sum).Sum)
-    } catch {
-      $sw.Stop()
-      return [pscustomobject]@{ ok = $false; reason = ('copy-failed: ' + $_.Exception.Message.Split([char]10)[0]); stats = $stats }
-    }
-    $sw.Stop()
-    return [pscustomobject]@{ ok = (Test-SharedScope); stats = $stats; reason = 'copied'; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+    $Map[$rel] = $ent
+  }
+}
+
+function Expand-ManifestSourceFile {
+  param([string]$SrcPath, [string]$DestPath, $Entry, [ref]$Stats, [string]$CountKind, [string]$RootFull)
+  if (-not (Test-Path -LiteralPath $SrcPath -PathType Leaf)) {
+    $Stats.Value.Missing++
+    Write-Audit 'warn' ("共享投影：源文件缺失 " + [string]$Entry.Path)
+    return
   }
   try {
-    $asar = Read-AsarIndex $paths.asar
-    $dshNode = $asar.Index.files.dsh
-    if ($null -eq $dshNode) { return [pscustomobject]@{ ok = $false; reason = 'asar-layout-unknown' } }
-    $stream = [System.IO.File]::OpenRead($paths.asar)
-    $nmNode = $dshNode.files.node_modules
-    if ($null -eq $nmNode) { return [pscustomobject]@{ ok = $false; reason = 'asar-node-modules-missing' } }
-    $ref = [ref]$stats
-    Expand-AsarTree -Node $nmNode.files -RelPath 'node_modules' -OutDir $root -Stream $stream -DataStart $asar.DataStart -UnpackedRoot (Join-Path (Split-Path $paths.asar -Parent) 'app.asar.unpacked\dsh') -Stats $ref
+    if (-not (Test-PathUnderRoot $RootFull $DestPath)) { throw ('目标路径越出投影根: ' + $DestPath) }
+    $fi = Get-Item -LiteralPath $SrcPath -Force
+    if ([int64]$fi.Length -ne [int64]$Entry.Bytes) { throw ('源文件大小不符: ' + [int64]$fi.Length + '/' + [int64]$Entry.Bytes) }
+    $srcHash = Get-FileSha256Hex $SrcPath
+    if ($srcHash -ine [string]$Entry.Sha256) { throw '源文件 sha256 与 manifest 不符' }
+    $destMatch = $false
+    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
+      $di = Get-Item -LiteralPath $DestPath -Force
+      if ([int64]$di.Length -eq [int64]$Entry.Bytes) {
+        if ((Get-FileSha256Hex $DestPath) -ieq [string]$Entry.Sha256) { $destMatch = $true }
+      }
+    }
+    if ($destMatch) { $Stats.Value.Skipped++; return }
+    $parent = Split-Path -Path $DestPath -Parent
+    if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    $tmp = $DestPath + '.dsh-restart-tmp-' + [guid]::NewGuid().ToString('N')
+    try {
+      Copy-Item -LiteralPath $SrcPath -Destination $tmp -Force -ErrorAction Stop
+      $ti = Get-Item -LiteralPath $tmp -Force
+      if ([int64]$ti.Length -ne [int64]$Entry.Bytes) { throw '临时文件大小不符' }
+      if ((Get-FileSha256Hex $tmp) -ine [string]$Entry.Sha256) { throw '临时文件 sha256 不符' }
+      Move-Item -LiteralPath $tmp -Destination $DestPath -Force -ErrorAction Stop
+      $tmp = $null
+      if ($CountKind -eq 'unpacked') { $Stats.Value.Unpacked++ } else { $Stats.Value.Files++ }
+      $Stats.Value.Bytes += [int64]$Entry.Bytes
+    } finally {
+      if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+    }
   } catch {
-    return [pscustomobject]@{ ok = $false; reason = ('extract-failed: ' + $_.Exception.Message.Split([char]10)[0]); stats = $stats }
+    $Stats.Value.Errors++
+    Write-Audit 'warn' ("共享投影：写入失败 " + [string]$Entry.Path + " :: " + $_.Exception.Message.Split([char]10)[0])
+  }
+}
+
+function Expand-ManifestAsarPacked {
+  param($Entry, $AsarEntry, [string]$DestPath, $Stream, [int64]$DataStart, [ref]$Stats, [string]$RootFull)
+  $tmp = $null
+  $tmpStream = $null
+  $sha = $null
+  try {
+    if (-not (Test-PathUnderRoot $RootFull $DestPath)) { throw ('目标路径越出投影根: ' + $DestPath) }
+    $entSize = -1
+    if ($AsarEntry.PSObject.Properties['size']) { $entSize = [int64]$AsarEntry.size }
+    if ($entSize -ne [int64]$Entry.Bytes) { throw ('asar 条目大小与 manifest 不符: ' + $entSize + '/' + [int64]$Entry.Bytes) }
+    $destMatch = $false
+    if (Test-Path -LiteralPath $DestPath -PathType Leaf) {
+      $di = Get-Item -LiteralPath $DestPath -Force
+      if ([int64]$di.Length -eq [int64]$Entry.Bytes) {
+        if ((Get-FileSha256Hex $DestPath) -ieq [string]$Entry.Sha256) { $destMatch = $true }
+      }
+    }
+    $parent = Split-Path -Path $DestPath -Parent
+    if (-not $destMatch -and $parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent | Out-Null }
+    if (-not $destMatch) { $tmp = $DestPath + '.dsh-restart-tmp-' + [guid]::NewGuid().ToString('N') }
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    $buf = New-Object byte[] 1048576
+    $sink = New-Object byte[] 1048576
+    $offset = 0
+    if ($AsarEntry.PSObject.Properties['offset']) { $offset = [int64]$AsarEntry.offset }
+    [void]$Stream.Seek($DataStart + $offset, [System.IO.SeekOrigin]::Begin)
+    if (-not $destMatch) {
+      $tmpStream = [System.IO.File]::Open($tmp, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None)
+    }
+    $remaining = [int64]$Entry.Bytes
+    while ($remaining -gt 0) {
+      $want = [int][Math]::Min([int64]$buf.Length, $remaining)
+      $n = $Stream.Read($buf, 0, $want)
+      if ($n -le 0) { throw ('short read: ' + ([int64]$Entry.Bytes - $remaining) + '/' + [int64]$Entry.Bytes) }
+      [void]$sha.TransformBlock($buf, 0, $n, $sink, 0)
+      if ($null -ne $tmpStream) { $tmpStream.Write($buf, 0, $n) }
+      $remaining -= $n
+    }
+    [void]$sha.TransformFinalBlock($buf, 0, 0)
+    $hex = [System.BitConverter]::ToString($sha.Hash).Replace('-', '').ToLowerInvariant()
+    if ($hex -ine [string]$Entry.Sha256) { throw 'asar 源内容 sha256 与 manifest 不符' }
+    if ($null -ne $tmpStream) { $tmpStream.Dispose(); $tmpStream = $null }
+    if ($destMatch) { $Stats.Value.Skipped++; return }
+    $ti = Get-Item -LiteralPath $tmp -Force
+    if ([int64]$ti.Length -ne [int64]$Entry.Bytes) { throw '临时文件大小不符' }
+    if ((Get-FileSha256Hex $tmp) -ine [string]$Entry.Sha256) { throw '临时文件 sha256 不符' }
+    Move-Item -LiteralPath $tmp -Destination $DestPath -Force -ErrorAction Stop
+    $tmp = $null
+    $Stats.Value.Files++
+    $Stats.Value.Bytes += [int64]$Entry.Bytes
+  } catch {
+    $Stats.Value.Errors++
+    Write-Audit 'warn' ("共享投影：写入失败 " + [string]$Entry.Path + " :: " + $_.Exception.Message.Split([char]10)[0])
   } finally {
-    if ($stream) { $stream.Dispose() }
+    if ($null -ne $tmpStream) { try { $tmpStream.Dispose() } catch { } }
+    if ($null -ne $sha) { try { $sha.Dispose() } catch { } }
+    if ($tmp -and (Test-Path -LiteralPath $tmp)) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function Expand-ManifestProjection {
+  param($Manifest, $Paths, [string]$Root, [ref]$Stats, $Expected)
+  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $map = $null
+  $stream = $null
+  $asar = $null
+  $unpackedRoot = ''
+  if ($Manifest.Layout -eq 'asar') {
+    if ($Manifest.PSObject.Properties['AsarIndex'] -and $null -ne $Manifest.AsarIndex) { $asar = $Manifest.AsarIndex } else { $asar = Read-AsarIndex ([string]$Paths.asar) }
+    $dshNode = Get-JsonField (Get-JsonField $asar.Index 'files') 'dsh'
+    $nmNode = Get-JsonField (Get-JsonField $dshNode 'files') 'node_modules'
+    if ($null -eq $nmNode) { throw 'asar-layout-unknown: node_modules missing' }
+    if (-not $nmNode.PSObject.Properties['files']) { throw 'asar-node-modules-missing' }
+    $map = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::OrdinalIgnoreCase)
+    Add-AsarNodeEntries $nmNode.files 'node_modules' $map
+    $stream = [System.IO.File]::OpenRead([string]$Paths.asar)
+    $unpackedRoot = Join-Path (Split-Path ([string]$Paths.asar) -Parent) 'app.asar.unpacked\dsh'
+  }
+  try {
+    foreach ($entry in @($Manifest.Files)) {
+      $relWin = ([string]$entry.RelPath) -replace '/', '\'
+      [void]$Expected.Add($relWin)
+      $dest = Join-Path $Root $relWin
+      if ($Manifest.Layout -eq 'asar') {
+        $ae = $null
+        if ($map.ContainsKey([string]$entry.Path)) { $ae = $map[[string]$entry.Path] }
+        if ($null -eq $ae) {
+          $Stats.Value.Missing++
+          Write-Audit 'warn' ("共享投影：asar 中缺少 manifest 条目 " + [string]$entry.Path)
+          continue
+        }
+        if ($ae.PSObject.Properties['link']) {
+          $Stats.Value.Errors++
+          Write-Audit 'warn' ("共享投影：asar 条目是链接 " + [string]$entry.Path)
+          continue
+        }
+        if ($ae.PSObject.Properties['unpacked'] -and $ae.unpacked) {
+          $src = Join-Path $unpackedRoot (([string]$entry.Path) -replace '/', '\')
+          Expand-ManifestSourceFile -SrcPath $src -DestPath $dest -Entry $entry -Stats $Stats -CountKind 'unpacked' -RootFull $rootFull
+        } else {
+          Expand-ManifestAsarPacked -Entry $entry -AsarEntry $ae -DestPath $dest -Stream $stream -DataStart ([int64]$asar.DataStart) -Stats $Stats -RootFull $rootFull
+        }
+      } else {
+        $src = Join-Path ([string]$Paths.runtimeDir) (([string]$entry.Path) -replace '/', '\')
+        Expand-ManifestSourceFile -SrcPath $src -DestPath $dest -Entry $entry -Stats $Stats -CountKind 'file' -RootFull $rootFull
+      }
+    }
+  } finally {
+    if ($null -ne $stream) { try { $stream.Dispose() } catch { } }
+  }
+}
+
+function Invoke-SafeStaleQuarantine {
+  <# 把投影里不在期望集合中的文件移入可回溯的隔离目录；跳过重解析点、拒绝越界路径、加锁文件计 Errors。 #>
+  param([string]$Root, $Expected, [ref]$Stats, [string]$DshHomeDir)
+  $quarantineDir = ''
+  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  if (-not (Test-Path -LiteralPath $rootFull -PathType Container)) { return '' }
+  $stale = New-Object System.Collections.ArrayList
+  $dirs = New-Object System.Collections.ArrayList
+  $stack = New-Object 'System.Collections.Generic.Stack[string]'
+  $stack.Push($rootFull)
+  while ($stack.Count -gt 0) {
+    $dir = $stack.Pop()
+    $dirFull = [System.IO.Path]::GetFullPath($dir)
+    if (-not (Test-PathUnderRoot $rootFull $dirFull)) {
+      $Stats.Value.Errors++
+      Write-Audit 'warn' ("共享投影：清理时拒绝越界目录 " + $dirFull)
+      continue
+    }
+    $entries = $null
+    try { $entries = @(Get-ChildItem -LiteralPath $dirFull -Force -ErrorAction Stop) } catch {
+      $Stats.Value.Errors++
+      Write-Audit 'warn' ("共享投影：清理扫描失败 " + $dirFull + " :: " + $_.Exception.Message.Split([char]10)[0])
+      continue
+    }
+    foreach ($e in $entries) {
+      $full = [System.IO.Path]::GetFullPath($e.FullName)
+      if (-not (Test-PathUnderRoot $rootFull $full) -or $full.Equals($rootFull, [System.StringComparison]::OrdinalIgnoreCase)) {
+        $Stats.Value.Errors++
+        Write-Audit 'warn' ("共享投影：清理时拒绝越界路径 " + $full)
+        continue
+      }
+      if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+        Write-Audit 'warn' ("共享投影：跳过重解析点（不跟随/不删除）" + $full.Substring($rootFull.Length + 1))
+        continue
+      }
+      if ($e.PSIsContainer) {
+        [void]$dirs.Add($full)
+        $stack.Push($full)
+        continue
+      }
+      $rel = $full.Substring($rootFull.Length + 1)
+      if ($rel -ieq '.dsh-restart-projection.json') { continue }
+      if (-not $Expected.Contains($rel)) { [void]$stale.Add([pscustomobject]@{ Full = $full; Rel = $rel }) }
+    }
+  }
+  if ($stale.Count -gt 0) {
+    $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
+    $backup = Join-Path $DshHomeDir ('backups\shared-projection-stale-' + $stamp)
+    if (Test-Path -LiteralPath $backup) { $backup = $backup + '-' + [guid]::NewGuid().ToString('N').Substring(0, 6) }
+    $backupFull = [System.IO.Path]::GetFullPath($backup)
+    try {
+      if (-not (Test-Path -LiteralPath $backupFull -PathType Container)) { New-Item -ItemType Directory -Force -Path $backupFull -ErrorAction Stop | Out-Null }
+      $quarantineDir = $backupFull
+      foreach ($s in $stale) {
+        $dest = [System.IO.Path]::GetFullPath((Join-Path $backupFull $s.Rel))
+        if (-not (Test-PathUnderRoot $backupFull $dest)) {
+          $Stats.Value.Errors++
+          Write-Audit 'warn' ("共享投影：隔离目标越界 " + $s.Rel)
+          continue
+        }
+        try {
+          $parent = Split-Path -Path $dest -Parent
+          if ($parent -and -not (Test-Path -LiteralPath $parent -PathType Container)) { New-Item -ItemType Directory -Force -Path $parent -ErrorAction Stop | Out-Null }
+          Move-Item -LiteralPath $s.Full -Destination $dest -Force -ErrorAction Stop
+          $Stats.Value.Removed++
+          $Stats.Value.Quarantined++
+        } catch {
+          $Stats.Value.Errors++
+          Write-Audit 'warn' ("共享投影：隔离旧文件失败 " + $s.Rel + " :: " + $_.Exception.Message.Split([char]10)[0])
+        }
+      }
+    } catch {
+      $Stats.Value.Errors++
+      Write-Audit 'warn' ("共享投影：创建隔离目录失败 " + $backupFull + " :: " + $_.Exception.Message.Split([char]10)[0])
+    }
+  }
+  $sortedDirs = @($dirs.ToArray() | Sort-Object { $_.Length } -Descending)
+  foreach ($d in $sortedDirs) {
+    if (-not (Test-Path -LiteralPath $d -PathType Container)) { continue }
+    try {
+      $item = Get-Item -LiteralPath $d -Force -ErrorAction Stop
+      if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      if (@(Get-ChildItem -LiteralPath $d -Force -ErrorAction Stop).Count -eq 0) { Remove-Item -LiteralPath $d -Force -ErrorAction Stop }
+    } catch {
+      $Stats.Value.Errors++
+      Write-Audit 'warn' ("共享投影：清理空目录失败 " + $d + " :: " + $_.Exception.Message.Split([char]10)[0])
+    }
+  }
+  return $quarantineDir
+}
+
+function Get-SharedScopeSafeStats([string]$Root) {
+  $files = 0
+  $bytes = [int64]0
+  if (-not $Root -or -not (Test-Path -LiteralPath $Root -PathType Container)) { return [pscustomobject]@{ files = 0; bytes = [int64]0 } }
+  $rootFull = [System.IO.Path]::GetFullPath($Root).TrimEnd('\', '/')
+  $stack = New-Object 'System.Collections.Generic.Stack[string]'
+  $stack.Push($rootFull)
+  while ($stack.Count -gt 0) {
+    $dir = $stack.Pop()
+    try { $entries = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch { continue }
+    foreach ($e in $entries) {
+      if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+      if ($e.PSIsContainer) { $stack.Push([System.IO.Path]::GetFullPath($e.FullName)); continue }
+      $full = [System.IO.Path]::GetFullPath($e.FullName)
+      if (-not (Test-PathUnderRoot $rootFull $full)) { continue }
+      $files++
+      try { $bytes += [int64](Get-Item -LiteralPath $full -Force).Length } catch { }
+    }
+  }
+  return [pscustomobject]@{ files = $files; bytes = $bytes }
+}
+
+function Repair-SharedScope {
+  <#
+    从已安装的 app.asar / 解包运行时重建 <DSH_HOME>\profiles\node_modules。
+    manifest 可用时以 desktop-runtime.json 的 files[path/bytes/sha256] 为权威：
+      - 源/落盘都按 sha256 校验；原子写（临时同级文件 + Move-Item -Force）；短读计 Errors；
+      - Missing/Errors/manifest-invalid 任一非零即 ok=false；
+      - 成功后才把多余/旧文件隔离到 $DshHome\backups\shared-projection-stale-*（可回溯），
+        不跟随重解析点、拒绝越界路径、加锁文件计 Errors；写入版本+manifest hash marker。
+  #>
+  $exe = Resolve-DesktopAppPath
+  if (-not $exe) { return [pscustomobject]@{ ok = $false; reason = 'desktop-app-missing'; stats = $null; quarantineDir = '' } }
+  $paths = Get-DesktopPaths $exe
+  $root = Get-SharedScopePath
+  $stats = [pscustomobject]@{ Files = 0; Unpacked = 0; Skipped = 0; Links = 0; Missing = 0; Errors = 0; Removed = 0; Quarantined = 0; Bytes = [int64]0 }
+  $quarantineDir = ''
+  $manifestHash = ''
+  $manifestPresent = $false
+  $sw = [System.Diagnostics.Stopwatch]::StartNew()
+  $manifest = $null
+  try {
+    $manifest = Read-DesktopRuntimeManifest $paths
+  } catch {
+    $stats.Errors++
+    $sw.Stop()
+    return [pscustomobject]@{ ok = $false; reason = ('manifest-invalid: ' + $_.Exception.Message.Split([char]10)[0]); stats = $stats; quarantineDir = ''; manifestPresent = $false; manifestHash = ''; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+  }
+  $manifestPresent = [bool]$manifest.Present
+  if ($manifestPresent) { $manifestHash = [string]$manifest.ManifestHash }
+  try {
+    New-Item -ItemType Directory -Force -Path $root -ErrorAction Stop | Out-Null
+  } catch {
+    $sw.Stop()
+    return [pscustomobject]@{ ok = $false; reason = ('projection-root-create-failed: ' + $_.Exception.Message.Split([char]10)[0]); stats = $stats; quarantineDir = ''; manifestPresent = $manifestPresent; manifestHash = $manifestHash; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+  }
+  $expected = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+  $ref = [ref]$stats
+  $isAsar = Test-Path -LiteralPath $paths.asar -PathType Leaf
+  if ($isAsar) {
+    if ($manifestPresent) {
+      try {
+        Expand-ManifestProjection -Manifest $manifest -Paths $paths -Root $root -Stats $ref -Expected $expected
+      } catch {
+        $stats.Errors++
+        Write-Audit 'warn' ("共享投影：manifest 展开失败 :: " + $_.Exception.Message.Split([char]10)[0])
+      }
+    } else {
+      $stream = $null
+      try {
+        $asar = Read-AsarIndex $paths.asar
+        $dshNode = Get-JsonField (Get-JsonField $asar.Index 'files') 'dsh'
+        if ($null -eq $dshNode) { throw 'asar-layout-unknown' }
+        $nmNode = Get-JsonField (Get-JsonField $dshNode 'files') 'node_modules'
+        if ($null -eq $nmNode) { throw 'asar-node-modules-missing' }
+        $stream = [System.IO.File]::OpenRead($paths.asar)
+        Expand-AsarTree -Node $nmNode.files -RelPath 'node_modules' -OutDir $root -Stream $stream -DataStart ([int64]$asar.DataStart) -UnpackedRoot (Join-Path (Split-Path $paths.asar -Parent) 'app.asar.unpacked\dsh') -Stats $ref -Expected $expected
+      } catch {
+        $stats.Errors++
+        Write-Audit 'warn' ("共享投影：asar 展开失败 :: " + $_.Exception.Message.Split([char]10)[0])
+      } finally { if ($null -ne $stream) { try { $stream.Dispose() } catch { } } }
+    }
+  } elseif (Test-Path -LiteralPath $paths.runtimeDir -PathType Container) {
+    if ($manifestPresent) {
+      try {
+        Expand-ManifestProjection -Manifest $manifest -Paths $paths -Root $root -Stats $ref -Expected $expected
+      } catch {
+        $stats.Errors++
+        Write-Audit 'warn' ("共享投影：manifest 展开失败 :: " + $_.Exception.Message.Split([char]10)[0])
+      }
+    } else {
+      # 旧版解包布局（无 manifest）：仅 /E 增量复制、不做镜像清空；捕获 robocopy 退出码（>=8 失败），再逐文件校验并隔离多余文件。
+      $srcNm = Join-Path $paths.runtimeDir 'node_modules'
+      if (-not (Test-Path -LiteralPath $srcNm -PathType Container)) {
+        $sw.Stop()
+        return [pscustomobject]@{ ok = $false; reason = 'desktop-runtime-missing'; stats = $stats; quarantineDir = ''; manifestPresent = $false; manifestHash = ''; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+      }
+      $rc = -1
+      try {
+        & (Get-SystemTool 'robocopy') $srcNm $root /E /NFL /NDL /NJH /NJS /NP /R:2 /W:1 *> $null
+        if ($null -ne $LASTEXITCODE) { $rc = [int]$LASTEXITCODE }
+      } catch {
+        $stats.Errors++
+        $sw.Stop()
+        return [pscustomobject]@{ ok = $false; reason = ('copy-failed: ' + $_.Exception.Message.Split([char]10)[0]); stats = $stats; quarantineDir = ''; manifestPresent = $false; manifestHash = ''; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+      }
+      if ($rc -ge 8 -or $rc -lt 0) {
+        $stats.Errors++
+        $sw.Stop()
+        return [pscustomobject]@{ ok = $false; reason = ('robocopy-failed: rc=' + $rc); stats = $stats; quarantineDir = ''; manifestPresent = $false; manifestHash = ''; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+      }
+      $srcFull = [System.IO.Path]::GetFullPath($srcNm).TrimEnd('\', '/')
+      $pairs = New-Object System.Collections.ArrayList
+      $stack = New-Object 'System.Collections.Generic.Stack[string]'
+      $stack.Push($srcFull)
+      while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        try { $entries = @(Get-ChildItem -LiteralPath $dir -Force -ErrorAction Stop) } catch {
+          $stats.Errors++
+          Write-Audit 'warn' ("共享投影：解包源扫描失败 " + $dir + " :: " + $_.Exception.Message.Split([char]10)[0])
+          continue
+        }
+        foreach ($e in $entries) {
+          if (($e.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { continue }
+          if ($e.PSIsContainer) { $stack.Push([System.IO.Path]::GetFullPath($e.FullName)); continue }
+          $rel = $e.FullName.Substring($srcFull.Length + 1)
+          [void]$expected.Add($rel)
+          [void]$pairs.Add([pscustomobject]@{ Src = $e.FullName; Rel = $rel; Bytes = [int64]$e.Length })
+        }
+      }
+      foreach ($p in $pairs) {
+        $dest = Join-Path $root $p.Rel
+        if (-not (Test-Path -LiteralPath $dest -PathType Leaf)) {
+          $stats.Missing++
+          Write-Audit 'warn' ("共享投影：解包复制后缺少 " + $p.Rel)
+          continue
+        }
+        try {
+          if (Test-SameFileContent $p.Src $dest) {
+            $stats.Skipped++
+            $stats.Files++
+            $stats.Bytes += [int64]$p.Bytes
+          } else {
+            $stats.Errors++
+            Write-Audit 'warn' ("共享投影：解包复制后内容不符 " + $p.Rel)
+          }
+        } catch {
+          $stats.Errors++
+          Write-Audit 'warn' ("共享投影：校验解包文件失败 " + $p.Rel + " :: " + $_.Exception.Message.Split([char]10)[0])
+        }
+      }
+    }
+  } else {
+    $sw.Stop()
+    return [pscustomobject]@{ ok = $false; reason = 'desktop-runtime-missing'; stats = $stats; quarantineDir = ''; manifestPresent = $manifestPresent; manifestHash = $manifestHash; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+  }
+  if ($stats.Missing -eq 0 -and $stats.Errors -eq 0 -and -not (Test-SharedScope)) {
+    $stats.Errors++
+    Write-Audit 'warn' '共享投影：重建后仍缺少必需基础包'
+  }
+  if ($stats.Missing -eq 0 -and $stats.Errors -eq 0) {
+    try {
+      $quarantineDir = Invoke-SafeStaleQuarantine -Root $root -Expected $expected -Stats $ref -DshHomeDir $DshHome
+    } catch {
+      $stats.Errors++
+      Write-Audit 'warn' ("共享投影：清理旧文件异常 :: " + $_.Exception.Message.Split([char]10)[0])
+    }
+  }
+  if ($stats.Missing -eq 0 -and $stats.Errors -eq 0 -and $manifestPresent) {
+    $marker = [ordered]@{
+      schemaVersion       = 1
+      runtimeVersion      = [string]$manifest.RuntimeVersion
+      hostProtocolVersion = [int]$manifest.HostProtocolVersion
+      manifestHash        = [string]$manifest.ManifestHash
+      fileCount           = @($manifest.Files).Count
+      layout              = [string]$manifest.Layout
+      updatedAt           = (Get-NowIso)
+    }
+    try {
+      Write-Utf8Atomic (Get-SharedScopeMarkerPath $root) ($marker | ConvertTo-Json -Compress)
+    } catch {
+      $stats.Errors++
+      Write-Audit 'warn' ("共享投影：写 marker 失败 :: " + $_.Exception.Message.Split([char]10)[0])
+    }
   }
   $sw.Stop()
-  return [pscustomobject]@{ ok = (Test-SharedScope); stats = $stats; reason = 'extracted'; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
+  $ok = ($stats.Missing -eq 0 -and $stats.Errors -eq 0 -and (Test-SharedScope))
+  $reason = if ($stats.Missing -gt 0 -or $stats.Errors -gt 0) { ('incomplete: missing=' + $stats.Missing + ' errors=' + $stats.Errors) }
+            elseif (-not $ok) { 'shared-scope-incomplete' }
+            elseif ($paths.layout -eq 'unpacked') { 'copied' }
+            else { 'extracted' }
+  return [pscustomobject]@{ ok = $ok; stats = $stats; reason = $reason; quarantineDir = $quarantineDir; manifestPresent = $manifestPresent; manifestHash = $manifestHash; elapsedSec = [math]::Round($sw.Elapsed.TotalSeconds, 1) }
 }
 
 function Backup-ProfileConfig {
@@ -3262,25 +4058,33 @@ function Repair-ShadowedBasePackages {
     （App 是 0.2.2-rc.3）→ settings 服务永远不注册 → 依赖它的 6 个插件全部 PENDING →
     欢迎窗口的 settings RPC 失败，App 显示「无法使用 / Web RPC failed」。
     这里把版本与共享投影不一致的基础包移进 .stale-packages（可回溯），让解析落回 App 自带版本。
+    -DryRun 只检查、不建目录、不移动任何包。
   #>
+  param([switch]$DryRun)
   $shared = Join-Path $DshHome 'profiles\node_modules\@deepseek-ai'
-  if (-not (Test-Path -LiteralPath $shared)) { return [pscustomobject]@{ ok = $false; moved = @(); reason = 'shared-scope-missing' } }
+  if (-not (Test-Path -LiteralPath $shared)) { return [pscustomobject]@{ ok = $false; moved = @(); reason = 'shared-scope-missing'; dryRun = [bool]$DryRun } }
   $nm = Join-Path $DshHome ('profiles\' + $Profile + '\node_modules\@deepseek-ai')
   $moved = New-Object System.Collections.ArrayList
   if (Test-Path -LiteralPath $nm) {
     $stale = Join-Path $DshHome ('profiles\' + $Profile + '\.stale-packages')
-    New-Item -ItemType Directory -Force -Path $stale | Out-Null
+    if (-not $DryRun) { New-Item -ItemType Directory -Force -Path $stale | Out-Null }
     $stamp = (Get-Date).ToString('yyyyMMdd-HHmmss')
     foreach ($dir in @(Get-ChildItem -LiteralPath $nm -Directory -ErrorAction SilentlyContinue)) {
       $sharedPkg = Join-Path $shared ($dir.Name + '\package.json')
       $localPkg = Join-Path $dir.FullName 'package.json'
-      if (-not (Test-Path -LiteralPath $sharedPkg) -or -not (Test-Path -LiteralPath $localPkg)) { continue }
+      if (-not (Test-Path -LiteralPath $sharedPkg -PathType Leaf) -or -not (Test-Path -LiteralPath $localPkg -PathType Leaf)) { continue }
       $lv = ''; $sv = ''
       try {
-        $lv = [string](Get-Content -LiteralPath $localPkg -Raw -Encoding UTF8 | ConvertFrom-Json).version
-        $sv = [string](Get-Content -LiteralPath $sharedPkg -Raw -Encoding UTF8 | ConvertFrom-Json).version
+        $lo = Get-Content -LiteralPath $localPkg -Raw -Encoding UTF8 | ConvertFrom-Json
+        $so = Get-Content -LiteralPath $sharedPkg -Raw -Encoding UTF8 | ConvertFrom-Json
+        $lv = [string](Get-JsonField $lo 'version')
+        $sv = [string](Get-JsonField $so 'version')
       } catch { continue }
       if (-not $lv -or -not $sv -or $lv -eq $sv) { continue }
+      if ($DryRun) {
+        [void]$moved.Add(($dir.Name + '@' + $lv + ' -> ' + $sv))
+        continue
+      }
       $dst = Join-Path $stale ($dir.Name + '-' + $lv + '-' + $stamp)
       try {
         Move-Item -LiteralPath $dir.FullName -Destination $dst -Force -ErrorAction Stop
@@ -3288,7 +4092,7 @@ function Repair-ShadowedBasePackages {
       } catch { }
     }
   }
-  return [pscustomobject]@{ ok = $true; moved = @($moved.ToArray()); reason = 'checked' }
+  return [pscustomobject]@{ ok = $true; moved = @($moved.ToArray()); reason = $(if ($DryRun) { 'checked-dry-run' } else { 'checked' }); dryRun = [bool]$DryRun }
 }
 
 # ---------------------------------------------------------------- DSH Desktop（Electron 宿主）
@@ -3771,17 +4575,29 @@ function Get-DesktopInstances {
   $procMap = Get-ProcessIndex -Refresh:$Refresh
   # 一次取成数组变量：function 返回单元素集合时 @() 之外再写 $h.xxx 会踩严格模式的
   # 「在此对象上找不到属性 commandLine」（实测，服务端筛完只剩 1 个宿主时必现）
-  $hostProcs = @(Get-DesktopHostProcesses)
+  $hostProcs = @(Get-DesktopHostProcesses -Refresh:$Refresh)
   foreach ($h in $hostProcs) {
     if (-not $procMap.ContainsKey([int]$h.mainPid)) { continue }
   $main = $procMap[[int]$h.mainPid]
     if (-not $main) { continue }
-    $mainPath = [string]$main.ExecutablePath
+    $mainPath = [string](Get-JsonField $main 'ExecutablePath')
     if (-not $mainPath) { continue }
-    if ([string]$main.CommandLine -match '--type=') { continue }
+    if ([string](Get-JsonField $main 'CommandLine') -match '--type=') { continue }
     $paths = Get-DesktopPaths $mainPath
     if (-not (Test-DesktopRuntime $paths)) { continue }
     if ($h.commandLine -notlike ('*' + $paths.runtimeDir + '*')) { continue }
+    $mainCreated = Get-JsonField $main 'CreationDate'
+    $mainStartIso = ''
+    if ($null -ne $mainCreated) {
+      try { $mainStartIso = ([datetime]$mainCreated).ToString('o') } catch { $mainStartIso = [string]$mainCreated }
+    }
+    $mainParentPid = 0
+    $mpRaw = Get-JsonField $main 'ParentProcessId'
+    if ($null -ne $mpRaw) { try { $mainParentPid = [int]$mpRaw } catch { $mainParentPid = 0 } }
+    $hostCreatedIso = ''
+    if ($null -ne $h.createdAt) {
+      try { $hostCreatedIso = ([datetime]$h.createdAt).ToString('o') } catch { $hostCreatedIso = [string]$h.createdAt }
+    }
     $profileName = ''
     if ($h.commandLine -match '[\\/]profiles[\\/]([A-Za-z0-9][A-Za-z0-9._-]{0,63})') { $profileName = $Matches[1] }
     $ports = @(Get-ListeningPorts $h.pid $rows)
@@ -3825,6 +4641,9 @@ function Get-DesktopInstances {
       nodeBin        = $paths.nodeBin
       http           = $pick.status
       start          = $(try { $proc.StartTime.ToString('o') } catch { '' })
+      hostCreatedAt  = $hostCreatedIso
+      mainStart      = $mainStartIso
+      mainParentPid  = $mainParentPid
       ws_mb          = $(if ($proc) { [math]::Round($proc.WorkingSet64 / 1MB, 1) } else { 0 })
       handles        = $(try { $proc.HandleCount } catch { -1 })
       source         = 'desktop-host'
@@ -4127,18 +4946,93 @@ function Stop-DesktopApp([int]$MainPid_, [int]$HostPid_, [int]$WaitSeconds) {
     桌面版的停机 = 杀 Electron 主进程整棵树（taskkill /T /F）。
     为什么不走温和 /T：GUI 的 WM_CLOSE 会触发 App 自己的「有任务在跑，确认退出？」对话框，
     graceSec 内必然等不到退出，随后还是强杀 —— 只是多闪一个框。续跑通知在停机前已写好。
-    身份复核：mainPid 必须仍对应一个通过四要素校验的桌面实例，且宿主子进程没换过。
+    身份复核（fresh snapshot）：重新扫描端口/进程/宿主子进程，核对 mainPid、宿主 pid、
+    创建时间、父进程关系与安装路径（以及发现阶段的快照），全部一致才允许 taskkill。
   #>
+  $expected = $script:Desktop
   $inst = $null
-  foreach ($i in @(Get-DesktopInstances)) { if ($i.mainPid -eq $MainPid_) { $inst = $i; break } }
+  foreach ($i in @(Get-DesktopInstances -Refresh)) { if ([int]$i.mainPid -eq $MainPid_) { $inst = $i; break } }
   if (-not $inst) {
-    Add-Step 'stop' "main pid=$MainPid_ 不是可识别的 DSH Desktop 主进程 → 拒绝停机（fail-closed）" 'fail'
+    Add-Step 'stop' "main pid=$MainPid_ 不是可识别的 DSH Desktop 主进程（fresh snapshot）→ 拒绝停机（fail-closed）" 'fail'
     return $false
   }
-  if ($HostPid_ -gt 0 -and $inst.pid -ne $HostPid_) {
-    Add-Step 'stop' "宿主子进程已变化（发现 $($inst.pid)，期望 $HostPid_）→ 拒绝停机" 'fail'
+  if ($HostPid_ -gt 0 -and [int]$inst.pid -ne $HostPid_) {
+    Add-Step 'stop' "宿主子进程已变化（fresh snapshot 发现 $($inst.pid)，期望 $HostPid_）→ 拒绝停机" 'fail'
     return $false
   }
+  # 新鲜宿主行：父进程必须仍是 MainPid_，命令行必须仍指向该安装的 runtimeDir。
+  $hostRow = $null
+  foreach ($h in @(Get-DesktopHostProcesses -Refresh)) {
+    if ([int]$h.pid -eq [int]$inst.pid -and [int]$h.mainPid -eq $MainPid_) { $hostRow = $h; break }
+  }
+  $identityError = ''
+  if ($null -eq $hostRow) {
+    $identityError = "fresh snapshot 中找不到宿主 pid=$($inst.pid) 且父进程 pid=$MainPid_ 的进程行"
+  }
+  $instMainPath = [string](Get-JsonField $inst 'mainPath')
+  $instPaths = $null
+  if (-not $identityError) {
+    if (-not $instMainPath -or -not (Test-Path -LiteralPath $instMainPath -PathType Leaf)) {
+      $identityError = "主进程安装路径不存在：$instMainPath"
+    } else {
+      $instPaths = Get-DesktopPaths $instMainPath
+      if (-not (Test-DesktopRuntime $instPaths)) { $identityError = "安装运行时不存在：$($instPaths.runtimeDir)" }
+      elseif ([string](Get-JsonField $hostRow 'commandLine') -notlike ('*' + $instPaths.runtimeDir + '*')) { $identityError = '宿主命令行安装路径与 discovered runtimeDir 不一致' }
+    }
+  }
+  if (-not $identityError -and $expected) {
+    $expectedExe = ''
+    if ($expected.PSObject.Properties['exe']) { $expectedExe = [string]$expected.exe }
+    if ($expectedExe -and ($instMainPath -ine $expectedExe)) { $identityError = "主进程安装路径已变化（发现 $instMainPath，期望 $expectedExe）" }
+  }
+  $mainProc = $null
+  if (-not $identityError) {
+    try { $mainProc = Get-Process -Id $MainPid_ -ErrorAction Stop } catch { $mainProc = $null }
+    if ($null -eq $mainProc) { $identityError = "主进程 pid=$MainPid_ 已不存在" }
+  }
+  $freshMainStart = $null
+  if (-not $identityError) {
+    try { $freshMainStart = $mainProc.StartTime } catch { $freshMainStart = $null }
+    if ($null -eq $freshMainStart) { $identityError = '无法读取主进程创建时间' }
+  }
+  if (-not $identityError -and $expected) {
+    $expMainStart = ''
+    if ($expected.PSObject.Properties['mainStart']) { $expMainStart = [string]$expected.mainStart }
+    if ($expMainStart) {
+      try {
+        if ([Math]::Abs(($freshMainStart - [datetime]$expMainStart).TotalSeconds) -gt 5) {
+          $identityError = ("主进程创建时间已变化（发现 " + $freshMainStart.ToString('o') + "，期望 " + $expMainStart + "）")
+        }
+      } catch { $identityError = ('主进程创建时间无法比较：' + $_.Exception.Message.Split([char]10)[0]) }
+    }
+    $expHostCreated = ''
+    if ($expected.PSObject.Properties['hostCreatedAt']) { $expHostCreated = [string]$expected.hostCreatedAt }
+    $freshHostCreated = ''
+    if ($inst.PSObject.Properties['hostCreatedAt']) { $freshHostCreated = [string]$inst.hostCreatedAt }
+    if (-not $identityError -and $expHostCreated -and $freshHostCreated) {
+      try {
+        if ([Math]::Abs(([datetime]$freshHostCreated - [datetime]$expHostCreated).TotalSeconds) -gt 2) {
+          $identityError = ("宿主创建时间已变化（发现 " + $freshHostCreated + "，期望 " + $expHostCreated + "）")
+        }
+      } catch { $identityError = ('宿主创建时间无法比较：' + $_.Exception.Message.Split([char]10)[0]) }
+    }
+    $expParent = 0
+    if ($expected.PSObject.Properties['mainParentPid']) { try { $expParent = [int]$expected.mainParentPid } catch { $expParent = 0 } }
+    $freshParent = 0
+    if ($inst.PSObject.Properties['mainParentPid']) { try { $freshParent = [int]$inst.mainParentPid } catch { $freshParent = 0 } }
+    if (-not $identityError -and $expParent -gt 0 -and $freshParent -gt 0 -and $freshParent -ne $expParent) {
+      $identityError = ("主进程父 pid 已变化（发现 $freshParent，期望 $expParent）")
+    }
+  }
+  $freshParentTxt = ''
+  if ($inst.PSObject.Properties['mainParentPid']) { $freshParentTxt = [string]$inst.mainParentPid }
+  $freshCreatedTxt = ''
+  if ($inst.PSObject.Properties['hostCreatedAt']) { $freshCreatedTxt = [string]$inst.hostCreatedAt }
+  if ($identityError) {
+    Add-Step 'stop' ("身份复核失败 → 拒绝停机（fail-closed）：" + $identityError) 'fail'
+    return $false
+  }
+  Add-Step 'stop' ("身份复核通过（fresh snapshot）：main pid=$MainPid_ start=$($freshMainStart.ToString('o')) parent=$freshParentTxt exe=$instMainPath；host pid=$($inst.pid) created=$freshCreatedTxt") 'ok'
   Add-Step 'stop' "taskkill /PID $MainPid_ /T /F（DSH Desktop 主进程整棵树；续跑通知已写）" 'ok'
   $o = & (Get-SystemTool 'taskkill') /PID $MainPid_ /T /F 2>&1
   $rc = $LASTEXITCODE
@@ -4207,11 +5101,15 @@ function Start-DesktopApp {
     Add-Step 'shadowed' ("profile 里的旧版基础包会遮蔽 App 自带版本（settings 服务会起不来）→ 已移走：" +
       ($shadow.moved -join '；') + "（备份在 .stale-packages）") 'warn'
   }
-  if (-not (Test-SharedScope)) {
-    Add-Step 'shared-scope' '共享投影缺失（宿主会连基础包都 import 不到、App 直接打不开）→ 从 app.asar 重建' 'warn'
+  $scopeIntegrity = Test-SharedScopeIntegrity ([string]$plan.file)
+  if (-not $scopeIntegrity.ok) {
+    Add-Step 'shared-scope' ("共享投影需要重建（" + $scopeIntegrity.reason + "）→ 按 desktop-runtime manifest 校验并重建") 'warn'
     $rep = Repair-SharedScope
     if (-not $rep.ok) { throw ('共享投影重建失败：' + $rep.reason + '；可单独跑 dsh-restart-win -RepairSharedScope') }
-    Add-Step 'shared-scope' ("已重建 " + $rep.stats.Files + " 个文件（" + $rep.elapsedSec + "s）") 'ok'
+    Add-Step 'shared-scope' ("已重建 " + $rep.stats.Files + " 个文件（unpacked " + $rep.stats.Unpacked + "，跳过 " + $rep.stats.Skipped +
+      "，missing " + $rep.stats.Missing + "，errors " + $rep.stats.Errors + "，已移走 " + $rep.stats.Removed +
+      "，隔离 " + $rep.stats.Quarantined + "，" + $rep.elapsedSec + "s）") 'ok'
+    if ($rep.quarantineDir) { Write-Audit 'warn' ("共享投影旧文件已隔离到 " + $rep.quarantineDir) }
   }
   $env:DSH_HOME = $DshHome
   if ($env:DSH_RESTART_INJECT_HOST_ENV -ne '0') {
@@ -4257,6 +5155,10 @@ function Wait-DesktopHostReady([int]$MainPid_, [int]$MaxSec, [datetime]$MainStar
   # 等到超时为止（240s 白等）。所以调用方把启动那一刻的时间戳传进来，pid + 启动时刻一起核。
   $oldHostPid = 0
   if ($script:Desktop) { $oldHostPid = [int]$script:Desktop.pid }
+  if ($script:NewMainPid -and [int]$script:NewMainPid -ne [int]$MainPid_) {
+    Add-Step 'ready' ("期望的主进程 pid=$($script:NewMainPid) 与实际等待 pid=$MainPid_ 不一致 → 拒绝判定就绪（fail-closed）") 'fail'
+    return [pscustomobject]@{ ok = $false; reason = 'main-pid-mismatch' }
+  }
   $newMainStart = $null
   if ($MainStart -and $MainStart.Year -gt 1) { $newMainStart = $MainStart }
   if (-not $newMainStart) {
@@ -4328,6 +5230,8 @@ function Wait-DesktopHostReady([int]$MainPid_, [int]$MaxSec, [datetime]$MainStar
     }
     # 必须 -Refresh：不刷新就一直是启动前那次 WMI 快照（那时还没有新宿主），循环永远看不到它。
     foreach ($h in @(Get-DesktopHostProcesses -Refresh)) {
+      # 父进程必须是本次等待的主进程（防止另一套 Electron 实例的宿主被当成本次结果）。
+      if ([int]$h.mainPid -ne [int]$MainPid_) { continue }
       # 只排掉「本次启动之前就存在、且确实还是那一代」的宿主。pid 会被复用：本机复现过
       # oldHostPid 恰好等于新宿主 pid 的情形（上一代被复用），无条件跳过就会永远等不到就绪。
       # 判据仍是出生时刻——它晚于本次启动，就不是我们要排掉的那一代。
@@ -4667,6 +5571,7 @@ function Test-DesktopVerify {
   if (-not (Test-Path -LiteralPath $root)) { New-Item -ItemType Directory -Force -Path $root | Out-Null }
   $v = Join-Path $root ("dsh-desktop-verify." + [guid]::NewGuid().ToString('N').Substring(0, 8))
   $p = $null
+  $helperProc = $null
   $keepLog = $false
   $vPort = 0
   try {
@@ -4738,15 +5643,177 @@ function Test-DesktopVerify {
     if ($exe) { $paths = Get-DesktopPaths $exe }
     if (-not $paths) {
       Add-Step 'deep-verify' '找不到 DSH Desktop 可执行文件 → 无法做桌面版深度验证；用 -Record 记录启动命令后重试' 'fail'
-      return [pscustomobject]@{ ok = $false; reason = 'desktop-app-missing' }
+      return [pscustomobject]@{ ok = $false; reason = 'desktop-app-missing'; retryable = $false }
     }
     if (-not (Test-DesktopRuntime $paths)) {
       Add-Step 'deep-verify' "找不到桌面版运行时（既没有 app.asar，也没有 resources\app\dsh）：$($paths.appRoot)\resources" 'fail'
-      return [pscustomobject]@{ ok = $false; reason = 'desktop-entry-missing' }
+      return [pscustomobject]@{ ok = $false; reason = 'desktop-entry-missing'; retryable = $false }
     }
+    if (-not (Test-DesktopRuntimeEntry $paths)) {
+      Add-Step 'deep-verify' ("桌面宿主入口缺失：找不到 dsh-desktop-host\lib\index.js（" + [string]$paths.entry + "）→ fail-closed") 'fail'
+      return [pscustomobject]@{ ok = $false; reason = 'desktop-entry-missing'; retryable = $false }
+    }
+    $manifestMeta = $null
+    try {
+      $manifestMeta = Get-DesktopRuntimeManifestMeta $paths
+    } catch {
+      Add-Step 'deep-verify' ("desktop-runtime.json 无法读取/解析：" + $_.Exception.Message.Split([char]10)[0] + " → fail-closed") 'fail'
+      return [pscustomobject]@{ ok = $false; reason = 'manifest-invalid'; retryable = $false }
+    }
+    if ($manifestMeta.Invalid) {
+      Add-Step 'deep-verify' ("desktop-runtime.json 无效：" + [string]$manifestMeta.Error + " → fail-closed") 'fail'
+      return [pscustomobject]@{ ok = $false; reason = 'manifest-invalid'; retryable = $false }
+    }
+    $protocolVersion = 0
+    if ($manifestMeta.Present) { $protocolVersion = [int]$manifestMeta.HostProtocolVersion }
 
     $out = Join-Path $v 'boot.out'
     $err = Join-Path $v 'boot.err'
+    $verifyStart = Get-Date
+    $deadline = $verifyStart.AddSeconds($VerifyReadySec)
+    # 动作总预算同样封顶（见 Set-ActionBudget）：桌面版深验证是整条链里最长的一段，
+    # 实测本机就要 70s+，机器慢或插件多时能顶到 150s。
+    if ($script:ActionDeadline -and $script:ActionDeadline -lt $deadline) { $deadline = $script:ActionDeadline }
+
+    if ($protocolVersion -ge 5) {
+      $nodeExe = [string](Get-DesktopNodeExe)
+      if (-not $nodeExe -or -not (Test-Path -LiteralPath $nodeExe -PathType Leaf)) {
+        Add-Step 'deep-verify' '找不到可用 node（desktop/PATH）→ 无法启动 desktop-verify helper（fail-closed）' 'fail'
+        return [pscustomobject]@{ ok = $false; reason = 'node-missing'; retryable = $false }
+      }
+      $helperPath = [System.IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..\lib\desktop-verify.mjs'))
+      if (-not (Test-Path -LiteralPath $helperPath -PathType Leaf)) {
+        Add-Step 'deep-verify' ("缺少桌面 IPC 验证 helper：" + $helperPath + " → fail-closed") 'fail'
+        return [pscustomobject]@{ ok = $false; reason = 'verify-helper-missing'; retryable = $false }
+      }
+      $resultPath = Join-Path $v 'verify-result.json'
+      $totalBudget = [int][Math]::Floor(($deadline - (Get-Date)).TotalSeconds)
+      if ($totalBudget -lt 1) {
+        Add-Step 'deep-verify' '深度验证预算已耗尽 → 未启动隔离宿主（fail-closed）' 'fail'
+        return [pscustomobject]@{ ok = $false; reason = 'timeout'; retryable = $false }
+      }
+      $helperTimeoutSec = if ($totalBudget -gt 6) { $totalBudget - 4 } else { $totalBudget }
+      if ($helperTimeoutSec -lt 1) { $helperTimeoutSec = 1 }
+      $helperArgs = @(
+        $helperPath, '--exe', [string]$paths.exe, '--entry', [string]$paths.entry,
+        '--runtime-dir', [string]$paths.runtimeDir, '--profile-dir', [string]$vProfile,
+        '--primary-runtime', [string]$paths.primaryRuntime, '--pnpm', [string]$paths.pnpm,
+        '--node-bin', [string]$paths.nodeBin, '--timeout-sec', [string]$helperTimeoutSec,
+        '--result', [string]$resultPath, '--out', [string]$out, '--err', [string]$err
+      )
+      $psi = New-Object System.Diagnostics.ProcessStartInfo
+      $psi.FileName = $nodeExe
+      $psi.WorkingDirectory = $vProfile
+      $psi.UseShellExecute = $false
+      $psi.CreateNoWindow = $true
+      $psi.RedirectStandardOutput = $true
+      $psi.RedirectStandardError = $true
+      if ($psi.PSObject.Properties['ArgumentList']) {
+        foreach ($a in $helperArgs) { [void]$psi.ArgumentList.Add([string]$a) }
+      } else {
+        $quotedArgs = @()
+        foreach ($a in $helperArgs) {
+          $s = [string]$a
+          if ($s -match '[\s"]') {
+            $escaped = [regex]::Replace($s, '(\\*)"', '$1$1\"')
+            $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+            $quotedArgs += ('"' + $escaped + '"')
+          } else { $quotedArgs += $s }
+        }
+        $psi.Arguments = ($quotedArgs -join ' ')
+      }
+      if ($psi.PSObject.Properties['Environment']) {
+        try {
+          $psi.Environment['DSH_HOME'] = [string]$v
+          $psi.Environment['DSH_UC_PROFILE_NODE_MODULES'] = [string]$vNm
+        } catch {
+          $psi.EnvironmentVariables['DSH_HOME'] = [string]$v
+          $psi.EnvironmentVariables['DSH_UC_PROFILE_NODE_MODULES'] = [string]$vNm
+        }
+      } else {
+        $psi.EnvironmentVariables['DSH_HOME'] = [string]$v
+        $psi.EnvironmentVariables['DSH_UC_PROFILE_NODE_MODULES'] = [string]$vNm
+      }
+      $hp = [System.Diagnostics.Process]::Start($psi)
+      $helperProc = $hp
+      $hOutTask = $hp.StandardOutput.ReadToEndAsync()
+      $hErrTask = $hp.StandardError.ReadToEndAsync()
+      $verifyRound = 0
+      while (-not $hp.HasExited) {
+        $verifyRound++
+        Write-Activity 'deep-verify' ("等待隔离桌面宿主就绪（IPC protocol v" + $protocolVersion + "）：第 " + $verifyRound + " 轮，已等 " +
+          [int]((Get-Date) - $verifyStart).TotalSeconds + "s / 预算 " + $VerifyReadySec + "s" +
+          $(if ($null -ne (Get-BudgetLeftSec)) { "（本次动作剩余 " + (Get-BudgetLeftSec) + "s）" } else { '' }))
+        Write-ProgressLine 'deep-verify' ("隔离桌面宿主（IPC v" + $protocolVersion + "），第 " + $verifyRound + " 轮")
+        if ((Get-Date) -ge $deadline.AddSeconds(20)) {
+          try { & (Get-SystemTool 'taskkill') /PID $hp.Id /T /F *> $null } catch { }
+          break
+        }
+        Start-Sleep -Milliseconds 500
+      }
+      if (-not $hp.HasExited) { try { [void]$hp.WaitForExit(3000) } catch { } }
+      try { [void]$hOutTask.Wait(5000) } catch { }
+      try { [void]$hErrTask.Wait(5000) } catch { }
+      $hOut = ''
+      $hErr = ''
+      try { if ($hOutTask.IsCompleted) { $hOut = [string]$hOutTask.Result } } catch { }
+      try { if ($hErrTask.IsCompleted) { $hErr = [string]$hErrTask.Result } } catch { }
+      if ($hOut) { try { [System.IO.File]::AppendAllText($out, $hOut, (New-Object System.Text.UTF8Encoding($false))) } catch { } }
+      if ($hErr) { try { [System.IO.File]::AppendAllText($err, $hErr, (New-Object System.Text.UTF8Encoding($false))) } catch { } }
+      $helperExit = -1
+      try { $helperExit = [int]$hp.ExitCode } catch { }
+      $res = $null
+      $resError = ''
+      if (Test-Path -LiteralPath $resultPath -PathType Leaf) {
+        try { $res = Get-Content -LiteralPath $resultPath -Raw -Encoding UTF8 -ErrorAction Stop | ConvertFrom-Json }
+        catch { $resError = $_.Exception.Message.Split([char]10)[0] }
+      } else { $resError = 'helper result file missing' }
+      if ($null -eq $res) {
+        $keepLog = $true
+        $tail = @()
+        foreach ($f in @($out, $err)) {
+          if (Test-Path -LiteralPath $f) {
+            $l = @(Get-Content -LiteralPath $f -Encoding UTF8 -ErrorAction SilentlyContinue)
+            $tail += ($l | Select-Object -Last 15)
+            $tail += ($l | Select-String -Pattern 'error|throw|failed|EPERM|EADDRINUSE|unknown option' | Select-Object -First 10 | ForEach-Object { $_.Line })
+          }
+        }
+        $script:VerifyTail = $tail
+        Add-Step 'deep-verify' ("桌面宿主隔离实例未就绪：helper 未返回结果（exit=$helperExit）：$resError；日志保留在 $v") 'fail'
+        return [pscustomobject]@{ ok = $false; reason = 'verify-helper-failed'; logdir = $v; tail = $tail; retryable = $false }
+      }
+      if ([bool](Get-JsonField $res 'ok')) {
+        $rPort = 0
+        $rHttp = 0
+        try { $rPort = [int](Get-JsonField $res 'port') } catch { $rPort = 0 }
+        try { $rHttp = [int](Get-JsonField $res 'http') } catch { $rHttp = 0 }
+        $rUrl = [string](Get-JsonField $res 'url')
+        if ($rPort -le 0 -or ($rHttp -ne 401 -and $rHttp -ne 200)) {
+          Add-Step 'deep-verify' ("helper 返回 ok 但结果无效（port=$rPort http=$rHttp）→ fail-closed") 'fail'
+          return [pscustomobject]@{ ok = $false; reason = 'invalid-helper-result'; retryable = $false }
+        }
+        $vPort = $rPort
+        Add-Step 'deep-verify' ("桌面宿主隔离实例 $rPort 就绪 HTTP=$rHttp（IPC protocol v$protocolVersion，url=$rUrl；Electron Node 模式 + 临时 home）") 'ok'
+        return [pscustomobject]@{ ok = $true; port = $rPort; http = $rHttp; url = $rUrl; protocol = $protocolVersion; logdir = $v }
+      }
+      $keepLog = $true
+      $tail = @()
+      foreach ($f in @($out, $err)) {
+        if (Test-Path -LiteralPath $f) {
+          $l = @(Get-Content -LiteralPath $f -Encoding UTF8 -ErrorAction SilentlyContinue)
+          $tail += ($l | Select-Object -Last 15)
+          $tail += ($l | Select-String -Pattern 'error|throw|failed|EPERM|EADDRINUSE|unknown option' | Select-Object -First 10 | ForEach-Object { $_.Line })
+        }
+      }
+      $script:VerifyTail = $tail
+      $rReason = [string](Get-JsonField $res 'reason')
+      $rDetail = [string](Get-JsonField $res 'detail')
+      $why = if ($rDetail) { "$rReason：$rDetail" } else { $rReason }
+      Add-Step 'deep-verify' ("桌面宿主隔离实例未就绪（IPC protocol v$protocolVersion）：$why；日志保留在 $v") 'fail'
+      return [pscustomobject]@{ ok = $false; reason = $rReason; detail = $rDetail; logdir = $v; tail = $tail; retryable = ($rReason -eq 'exited') }
+    }
+
+    # 旧协议（<5，无 desktop-runtime hostProtocolVersion）：保持原有直接启动路径。
     $env2 = @{
       ELECTRON_RUN_AS_NODE = '1'
       DSH_HOME = $v
@@ -4756,11 +5823,6 @@ function Test-DesktopVerify {
     $p = Start-Process -FilePath $paths.exe -ArgumentList $vArgs `
          -WorkingDirectory $vProfile -WindowStyle Hidden -Environment $env2 `
          -RedirectStandardOutput $out -RedirectStandardError $err -PassThru
-
-    $deadline = (Get-Date).AddSeconds($VerifyReadySec)
-    # 动作总预算同样封顶（见 Set-ActionBudget）：桌面版深验证是整条链里最长的一段，
-    # 实测本机就要 70s+，机器慢或插件多时能顶到 150s。
-    if ($script:ActionDeadline -and $script:ActionDeadline -lt $deadline) { $deadline = $script:ActionDeadline }
     $lastHttp = 0
     $fatal = ''
     $lastScan = Get-Date
@@ -4824,8 +5886,17 @@ function Test-DesktopVerify {
     return [pscustomobject]@{ ok = $false; reason = 'not-ready'; logdir = $v; tail = $tail; retryable = [bool]$p.HasExited }
   } catch {
     Add-Step 'deep-verify' "桌面验证实例启动异常: $($_.Exception.Message)" 'fail'
-    return [pscustomobject]@{ ok = $false; error = $_.Exception.Message }
+    return [pscustomobject]@{ ok = $false; error = $_.Exception.Message; retryable = $false }
   } finally {
+    if ($null -ne $helperProc) {
+      try {
+        if (-not $helperProc.HasExited) {
+          $tk = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\taskkill.exe') `
+                -ArgumentList @('/PID', [string]$helperProc.Id, '/T', '/F') -PassThru -WindowStyle Hidden -ErrorAction Stop
+          [void]$tk.WaitForExit(8000)
+        }
+      } catch { try { if (-not $helperProc.HasExited) { & (Get-SystemTool 'taskkill') /PID $helperProc.Id /T /F *> $null } } catch { } }
+    }
     if ($p) {
       try {
         $tk = Start-Process -FilePath (Join-Path $env:SystemRoot 'System32\taskkill.exe') `
@@ -4924,7 +5995,7 @@ try {
   }
 
   if ($CheckShadowed) {
-    $shadow = Repair-ShadowedBasePackages
+    $shadow = Repair-ShadowedBasePackages -DryRun:$DryRun
     if (-not $shadow.ok) {
       Add-Step 'shadowed' ("无法检查：" + $shadow.reason) 'fail'
       Write-Terminal 'shadowed-check-failed' 1
@@ -4932,10 +6003,12 @@ try {
     }
     if ($shadow.moved.Count -eq 0) {
       Add-Step 'shadowed' 'profile 里没有遮蔽基础包的旧版本（@deepseek-ai/* 版本与 App 一致）' 'ok'
+    } elseif ($DryRun) {
+      Add-Step 'shadowed' ("-DryRun：以下旧版本将被移走（未创建备份目录、未移动任何包）：" + ($shadow.moved -join '；')) 'warn'
     } else {
       Add-Step 'shadowed' ("已移走旧版本：" + ($shadow.moved -join '；') + "（备份在 .stale-packages）") 'warn'
     }
-    Write-Terminal 'shadowed-checked' 0
+    if ($DryRun) { Write-Terminal 'dry-run' 0 } else { Write-Terminal 'shadowed-checked' 0 }
     exit 0
   }
 
@@ -4954,35 +6027,57 @@ try {
       # 与「演练不写入」的承诺矛盾 —— 2026-11-27 修。
       $exe = Resolve-DesktopAppPath
       $root = Get-SharedScopePath
-      $curFiles = 0; $curBytes = [int64]0
-      if (Test-Path -LiteralPath $root) {
-        $cur = @(Get-ChildItem -LiteralPath $root -Recurse -File -ErrorAction SilentlyContinue)
-        $curFiles = $cur.Count
-        if ($curFiles -gt 0) { $curBytes = [int64](($cur | Measure-Object Length -Sum).Sum) }
-      }
+      $curStats = Get-SharedScopeSafeStats $root
+      $curFiles = [int]$curStats.files
+      $curBytes = [int64]$curStats.bytes
       $layout = 'missing'
       $srcNote = '(找不到 DSH Desktop)'
+      $integrityNote = ''
       if ($exe) {
         $paths = Get-DesktopPaths $exe
         if (Test-Path -LiteralPath $paths.asar -PathType Leaf) { $layout = 'app.asar'; $srcNote = $paths.asar }
         elseif (Test-Path -LiteralPath (Join-Path $paths.runtimeDir 'node_modules') -PathType Container) {
           $layout = 'unpacked'; $srcNote = (Join-Path $paths.runtimeDir 'node_modules')
         }
+        try {
+          $ic = Test-SharedScopeIntegrity $exe
+          $integrityNote = "；当前 marker 检查：" + $(if ($ic.ok) { 'ok (' + $ic.reason + ')' } else { '需要重建 (' + $ic.reason + ')' })
+        } catch { $integrityNote = '；当前 marker 检查异常' }
       }
       Add-Step 'shared-scope' ("-DryRun：将用 $layout 重建 $root（当前 $curFiles 个文件 / " +
-        [math]::Round($curBytes / 1MB, 1) + "MB）；源：" + $srcNote + "；不写盘") 'warn'
+        [math]::Round($curBytes / 1MB, 1) + "MB）；源：" + $srcNote + $integrityNote + "；不写盘") 'warn'
       Write-Terminal 'dry-run' 0
       exit 0
     }
     $rep = Repair-SharedScope
     if ($rep.ok) {
+      $scopeSummary = [ordered]@{
+        files        = [int]$rep.stats.Files
+        unpacked     = [int]$rep.stats.Unpacked
+        skipped      = [int]$rep.stats.Skipped
+        missing      = [int]$rep.stats.Missing
+        errors       = [int]$rep.stats.Errors
+        removed      = [int]$rep.stats.Removed
+        quarantined  = [int]$rep.stats.Quarantined
+        bytes        = [int64]$rep.stats.Bytes
+        quarantineDir = [string]$rep.quarantineDir
+        manifestPresent = [bool]$rep.manifestPresent
+        manifestHash = [string]$rep.manifestHash
+      }
+      $script:Extra['sharedScope'] = $scopeSummary
       Add-Step 'shared-scope' ("已重建共享投影 " + (Get-SharedScopePath) + "：" + $rep.stats.Files + " 个文件、" +
         [math]::Round($rep.stats.Bytes / 1MB, 1) + "MB、" + $rep.elapsedSec + "s（unpacked " + $rep.stats.Unpacked +
-        "，跳过 " + $rep.stats.Skipped + "）") 'ok'
+        "，跳过 " + $rep.stats.Skipped + "，missing " + $rep.stats.Missing + "，errors " + $rep.stats.Errors +
+        "，已移走 " + $rep.stats.Removed + "，隔离 " + $rep.stats.Quarantined +
+        $(if ($rep.quarantineDir) { " → " + $rep.quarantineDir } else { '' }) + "）") 'ok'
       Write-Terminal 'shared-scope-repaired' 0
       exit 0
     }
-    Add-Step 'shared-scope' ("重建共享投影失败：" + $rep.reason) 'fail'
+    $failDetail = "重建共享投影失败：" + $rep.reason
+    if ($rep.stats) {
+      $failDetail += "（missing=" + $rep.stats.Missing + " errors=" + $rep.stats.Errors + "，已移走=" + $rep.stats.Removed + "，隔离=" + $rep.stats.Quarantined + "）"
+    }
+    Add-Step 'shared-scope' $failDetail 'fail'
     Write-Terminal 'shared-scope-failed' 1
     exit 1
   }
@@ -5178,6 +6273,19 @@ try {
     exit 0
   }
 
+  # ---- 1c. 只拉起（-Start）且已有运行实例：绝不停止/清理已有实例，直接返回（start-only never stops）
+  if ($Start -and $instances.Count -ge 1) {
+    $runningNote = "已有运行实例 pid=$($instances[0].pid)" + $(if ($script:MainPid) { " mainPid=$($script:MainPid)" } else { '' }) + " name=$($instances[0].name)"
+    if ($DryRun) {
+      Add-Step 'dry-run' ("-Start -DryRun：" + $runningNote + " → -Start 仅拉起，不停止/不清理已有实例；不做任何变更") 'ok'
+      Write-Terminal 'dry-run' 0
+      exit 0
+    }
+    Add-Step 'start' ($runningNote + " → -Start 仅拉起：不停止、不杀进程、不清理、不重复拉起，直接返回成功") 'ok'
+    Write-Terminal 'restarted-ok' 0
+    exit 0
+  }
+
   # ---- 2. 组合校验（R2 的便宜前置闸门）
   #      Windows 注意：任何 dsh profile 命令都会「真 boot 并写 cordis.yml」。
   #      因此这一步等价于一次浅启动，不能当作安全判据，只作为快速失败信号。
@@ -5257,12 +6365,16 @@ try {
 
     $script:VerifyTail = @()
     $dv = Invoke-DeepVerifyWithRetry
-    if ($dv -and -not $dv.ok) {
+    if (-not $dv -or -not $dv.ok) {
+      if (-not $dv) {
+        Add-Step 'deep-verify' '深度验证未返回结果（验证入口缺失或被跳过）→ fail-closed，旧实例保持不动' 'fail'
+      }
       if ($script:VerifyTail) { $script:VerifyTail | ForEach-Object { Write-Diag "      | $_" } }
       Write-Terminal 'verify-failed' 4
       exit 4
     }
-    if (-not $dv) { Add-Step 'deep-verify' '验证被跳过（找不到 dsh 本体）' 'warn' }
+  } elseif ($DryRun) {
+    Add-Step 'deep-verify' '-DryRun：跳过（不做副作用）' 'skip'
   } elseif ($Fast) {
     Add-Step 'deep-verify' '-Fast：按参数跳过深度验证' 'warn'
     if ($script:TargetPid -and -not $ForceUnverified) {
@@ -5272,7 +6384,7 @@ try {
       exit 10
     }
     if ($script:TargetPid) { Add-Step 'verify-gate' '-ForceUnverified：已显式承担"未验证即停机"的风险' 'warn' }
-  } elseif ($DryRun) { Add-Step 'deep-verify' '-DryRun：跳过（不做副作用）' 'skip' }
+  }
 
   # ---- 3b. 存储预检（fail-closed）：workspace.json 一旦写坏，宿主下次启动整域 FAILED，
   #      侧栏工作区变空、十个依赖插件 PENDING。必须在停机之前拦住，别去动正在跑的实例。
@@ -5290,13 +6402,15 @@ try {
     if ($envPlan.MachineFailed -or $envPlan.UserFailed) { $envNote = $envNote + '；注意：某层注册表读取失败，该层退化为继承值' }
     Add-Step 'env' $envNote 'ok'
     if ($script:HostKind -eq 'desktop') {
-      Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:MainPid) /T /F（DSH Desktop 主进程整棵树）" 'ok'
+      if (-not $Start) { Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:MainPid) /T /F（DSH Desktop 主进程整棵树）" 'ok' }
       Add-Step 'dry-run' "将执行的拉起: $($launch.file)（DSH Desktop 主进程），随后用 netstat 反查新的随机端口" 'ok'
     } else {
-      Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:TargetPid) /T /F（先温和 /T 再强杀）" 'ok'
+      if (-not $Start) { Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:TargetPid) /T /F（先温和 /T 再强杀）" 'ok' }
       Add-Step 'dry-run' "将执行的拉起: $($launch.file) $($launch.args -join ' ')  cwd=$($launch.cwd)  [来源: $($launch.source)]" 'ok'
     }
-    Add-Step 'dry-run' "将写续跑通知: $(Join-Path $DshHome '.smart-restart\pending-notice.json') session=$(Normalize-SessionId $Session)" 'ok'
+    if (-not $Start) {
+      Add-Step 'dry-run' "将写续跑通知: $(Join-Path $DshHome '.smart-restart\pending-notice.json') session=$(Normalize-SessionId $Session)" 'ok'
+    }
     Write-Terminal 'dry-run' 0
     exit 0
   }
@@ -5336,22 +6450,26 @@ try {
   if (-not $Start) { Backup-ProfileConfig }
 
   # ---- 7. 停机
-  if ($script:TargetPid) {
-    if (-not (Test-HostAlive $script:TargetPid $Port)) {
-      Add-Step 'stop' "目标 pid=$($script:TargetPid) 未通过判活复核（R14），按已消失处理" 'warn'
-    } else {
-      if ($TryCtrlC) { [void](Invoke-TryCtrlC $script:TargetPid); Start-Sleep -Seconds 2 }
-      $stopMain = $(if ($script:HostKind -eq 'desktop' -and $script:MainPid) { [int]$script:MainPid } else { 0 })
-      $stopped = Stop-DshInstance $script:TargetPid $GraceSec $stopMain
-      if (-not $stopped) { Write-Terminal 'stop-failed' 6; exit 6 }
-    }
-  } else { Add-Step 'stop' '无目标实例，跳过停机（冷启动）' 'skip' }
-  # 【P3 抢救的触发依据】记下「确实停过旧实例」：此后任何**意外异常**（catch）都必须先尝试
-  # 把宿主拉回来，绝不能就这么退出、把机器留在「DSH 已停」状态（用户能直接感知到的最坏结果）。
-  if ($script:TargetPid) { $script:StoppedPid = $script:TargetPid }
+  if ($Start) {
+    Add-Step 'stop' '-Start 仅拉起：不执行停机（start-only never stops）' 'skip'
+  } else {
+    if ($script:TargetPid) {
+      if (-not (Test-HostAlive $script:TargetPid $Port)) {
+        Add-Step 'stop' "目标 pid=$($script:TargetPid) 未通过判活复核（R14），按已消失处理" 'warn'
+      } else {
+        if ($TryCtrlC) { [void](Invoke-TryCtrlC $script:TargetPid); Start-Sleep -Seconds 2 }
+        $stopMain = $(if ($script:HostKind -eq 'desktop' -and $script:MainPid) { [int]$script:MainPid } else { 0 })
+        $stopped = Stop-DshInstance $script:TargetPid $GraceSec $stopMain
+        if (-not $stopped) { Write-Terminal 'stop-failed' 6; exit 6 }
+      }
+    } else { Add-Step 'stop' '无目标实例，跳过停机（冷启动）' 'skip' }
+    # 【P3 抢救的触发依据】记下「确实停过旧实例」：此后任何**意外异常**（catch）都必须先尝试
+    # 把宿主拉回来，绝不能就这么退出、把机器留在「DSH 已停」状态（用户能直接感知到的最坏结果）。
+    if ($script:TargetPid) { $script:StoppedPid = $script:TargetPid }
 
-  # ---- 7b. 回收旧实例遗留的孤儿 DSH 子进程（R22）
-  [void](Remove-OrphanDshChildren)
+    # ---- 7b. 回收旧实例遗留的孤儿 DSH 子进程（R22）
+    [void](Remove-OrphanDshChildren)
+  }
 
   # ---- 8. 等端口释放（R5）：等不到就报占用者并放弃启动
   if (-not (Wait-PortFree $Port $PortFreeSec)) {

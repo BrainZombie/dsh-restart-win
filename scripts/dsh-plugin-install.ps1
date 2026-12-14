@@ -1,4 +1,4 @@
-﻿#Requires -Version 7.0
+﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
   dsh-restart-win 的插件安装通道：装一个插件而不把宿主弄坏。
@@ -92,6 +92,7 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
 $script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$script:LastProbe = ''
 
 # ---------------------------------------------------------------- 解析（不写死任何安装路径）
 
@@ -102,6 +103,49 @@ function Get-Field {
   $prop = $Object.PSObject.Properties[$Name]
   if ($prop -and $null -ne $prop.Value) { return $prop.Value }
   return $Default
+}
+
+function Resolve-FullPath {
+  # 相对路径按 PowerShell 当前位置解析（不是进程 cwd），供报告/原子写/脱离子进程使用。
+  param([string]$Path)
+  if (-not $Path) { return $Path }
+  if ([System.IO.Path]::IsPathRooted($Path)) { return [System.IO.Path]::GetFullPath($Path) }
+  return [System.IO.Path]::GetFullPath((Join-Path (Get-Location).Path $Path))
+}
+
+function Write-Utf8FileAtomic {
+  # 先写同目录临时文件再替换，读方永远看不到半截 JSON；显式无 BOM（PS 5.1 的
+  # Set-Content -Encoding utf8 会写 BOM，Node 的 JSON.parse 会直接失败）。
+  param([string]$Path, [string]$Text)
+  $full = Resolve-FullPath $Path
+  $dir = Split-Path -Path $full -Parent
+  if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+  }
+  $tmp = $full + '.tmp-' + [guid]::NewGuid().ToString('N')
+  try {
+    [System.IO.File]::WriteAllText($tmp, $Text, (New-Object System.Text.UTF8Encoding($false)))
+    try { Move-Item -LiteralPath $tmp -Destination $full -Force }
+    catch {
+      [System.IO.File]::Copy($tmp, $full, $true)
+      Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+  }
+  finally {
+    if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
+  }
+}
+
+function ConvertTo-CmdLineArg {
+  # 把单个 argv 元素拼成 Windows 命令行片段（cmd 批处理或计划任务参数）。
+  param([string]$Value, [switch]$ForCmdFile)
+  $v = if ($null -eq $Value) { '' } else { [string]$Value }
+  if ($ForCmdFile) { $v = $v.Replace('%', '%%') }
+  if ($v -eq '') { return '""' }
+  if ($v -notmatch '[\s"&|<>^()%!]') { return $v }
+  $escaped = [regex]::Replace($v, '(\\*)"', '$1$1\"')
+  $escaped = [regex]::Replace($escaped, '(\\+)$', '$1$1')
+  return '"' + $escaped + '"'
 }
 
 function Invoke-EngineJson {
@@ -123,7 +167,10 @@ function Invoke-EngineJson {
     if (-not $raw) { $script:LastProbe = ('empty=' + $tmp); return $null }
     return ($raw | ConvertFrom-Json)
   }
-  catch { return $null }
+  catch {
+    $script:LastProbe = ('invoke-failed: ' + $_.Exception.Message)
+    return $null
+  }
   finally { if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } }
 }
 
@@ -153,7 +200,8 @@ function Get-DshFacts {
   #>
   $probeArgs = @('-Status')
   if ($Profile) { $probeArgs += @('-Profile', $Profile) }
-  if ($DshHome) { $probeArgs += @('-DshHome', $DshHome) }
+  if ($DshHome) { $probeArgs += @('-DshHome', (Resolve-FullPath ([string]$DshHome))) }
+  if ($stateDir) { $probeArgs += @('-StateDir', (Resolve-FullPath ([string]$stateDir))) }
   $st = Invoke-EngineJson -EngineArgs $probeArgs
   if (-not $st) { throw ('无法从 dsh-restart-win -Status -Json 取得机器事实（引擎不可用或输出不可解析）：' + [string]$script:LastProbe) }
   # 富对象在信封的 status 键下（契约 §3.3）；直接调用方若只拿到扁平结构也能用。
@@ -164,7 +212,7 @@ function Get-DshFacts {
   $facts = [ordered]@{
     hostKind     = [string](Get-Field $rich 'hostKind' '')
     profile      = $(if ($Profile) { $Profile } elseif ($probeProfile) { $probeProfile } else { 'desktop' })
-    dshHome      = $(if ($DshHome) { $DshHome } elseif ($probeHome) { $probeHome } else { Join-Path $env:USERPROFILE '.dsh' })
+    dshHome      = $(if ($DshHome) { Resolve-FullPath ([string]$DshHome) } elseif ($probeHome) { $probeHome } else { Join-Path $env:USERPROFILE '.dsh' })
     appRoot      = ''
     pnpm         = ''
     nodeExe      = ''
@@ -176,53 +224,99 @@ function Get-DshFacts {
     pnpmFromHost = [string](Get-Field $rich 'pnpm' '')
   }
   $inst = $null
+  $instancePnpm = ''
   $instances = @(Get-Field $rich 'instances' @())
   if ($instances.Count -gt 0) { $inst = $instances[0] }
   if ($inst) {
     if ($inst.PSObject.Properties['appRoot'] -and $inst.appRoot) { $facts.appRoot = [string]$inst.appRoot }
-    if ($inst.PSObject.Properties['pnpm'] -and $inst.pnpm) { $facts.pnpm = [string]$inst.pnpm }
+    if ($inst.PSObject.Properties['pnpm'] -and $inst.pnpm) { $instancePnpm = [string]$inst.pnpm }
     if ($inst.PSObject.Properties['nodeBin'] -and $inst.nodeBin) { $facts.nodeBin = [string]$inst.nodeBin }
   }
-  # 宿主没在跑时 instances 为空：从 -Status 给出的 desktopApp / 解析到的 exe 推导安装根
+  if (-not $facts.appRoot) { $facts.appRoot = [string](Get-Field $rich 'appRoot' '') }
+  # 宿主没在跑时 instances 为空：从 -Status 给出的 appRoot / desktopApp 推导安装根
   if (-not $facts.appRoot -and $facts.desktopApp) { $facts.appRoot = Split-Path -Path $facts.desktopApp -Parent }
-  # 优先用引擎给的「实际存在的那一个」：官方布局在 resources\runtime 下，解包后的桥把 pnpm
-  # 放到 resources\app\runtime 下，两个都试过再报错（2026-11-22 本机实测：直接拼官方路径会失败）。
-  $facts.pnpm = $facts.pnpmFromHost
-  if (-not $facts.pnpm) { $facts.pnpm = [string](Get-Field $rich 'pnpmResolved' '') }
-  if (-not $facts.pnpm -and $facts.appRoot) {
-    $facts.pnpm = Join-Path $facts.appRoot 'resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs'
+
+  # node.exe：显式覆盖优先；否则先验证引擎/宿主给的路径存在，最后才退回 PATH 上的 node。
+  if ($NodeExe) {
+    $facts.nodeExe = $NodeExe
   }
-  $facts.nodeExe = $facts.nodeFromHost
-  if ($NodeExe) { $facts.nodeExe = $NodeExe }
-  if (-not $facts.nodeExe -and $facts.nodeBin) {
-    $cand = Join-Path $facts.nodeBin 'node.exe'
-    if (Test-Path -LiteralPath $cand) { $facts.nodeExe = $cand }
-  }
-  if (-not $facts.nodeExe) {
-    $facts.nodeExe = [string](Get-Command node -ErrorAction SilentlyContinue).Source
+  else {
+    $nodeCandidates = [System.Collections.Generic.List[string]]::new()
+    foreach ($cand in @(
+        $facts.nodeFromHost,
+        $(if ($facts.nodeBin) { Join-Path $facts.nodeBin 'node.exe' } else { '' }),
+        $(if ($facts.appRoot) { Join-Path $facts.appRoot 'resources\runtime\bin\node.exe' } else { '' })
+      )) {
+      $text = [string]$cand
+      if ($text -and -not $nodeCandidates.Contains($text)) { $nodeCandidates.Add($text) }
+    }
+    foreach ($cand in $nodeCandidates) {
+      if (Test-Path -LiteralPath $cand -PathType Leaf) { $facts.nodeExe = $cand; break }
+    }
+    if (-not $facts.nodeExe) {
+      $nodeCmd = Get-Command node -ErrorAction SilentlyContinue
+      if ($nodeCmd) {
+        $nodeSource = [string](Get-Field $nodeCmd 'Source' '')
+        if ($nodeSource) { $facts.nodeExe = $nodeSource }
+      }
+    }
   }
   if (-not $facts.nodeExe) { throw '找不到 node.exe：宿主未运行且 PATH 上没有 node；用 -NodeExe 指定' }
-  if (-not (Test-Path -LiteralPath $facts.nodeExe)) { throw ('node.exe 不可用：' + $facts.nodeExe) }
-  if ($PnpmMjs) { $facts.pnpm = $PnpmMjs }
-  if (-not $facts.pnpm -or -not (Test-Path -LiteralPath $facts.pnpm)) {
-    throw ('找不到 pnpm.mjs：' + $(if ($facts.pnpm) { $facts.pnpm } else { '(未解析)' }) + '；用 -PnpmMjs 指定')
+  if (-not (Test-Path -LiteralPath $facts.nodeExe -PathType Leaf)) { throw ('node.exe 不可用：' + $facts.nodeExe) }
+
+  # pnpm.mjs：显式 -PnpmMjs 优先；否则按「引擎实测存在（pnpmResolved，桌面版优先自带）
+  # → 运行实例自带 → status.pnpm → appRoot 两种布局」顺序取第一个真实存在的文件。
+  # 不能先信 status.pnpm：解包布局/版本变化时它可能指向不存在的官方路径。
+  $pnpmCandidates = [System.Collections.Generic.List[string]]::new()
+  foreach ($cand in @(
+      [string](Get-Field $rich 'pnpmResolved' ''),
+      $instancePnpm,
+      $facts.pnpmFromHost,
+      $(if ($facts.appRoot) { Join-Path $facts.appRoot 'resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs' } else { '' }),
+      $(if ($facts.appRoot) { Join-Path $facts.appRoot 'resources\app\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs' } else { '' })
+    )) {
+    $text = [string]$cand
+    if ($text -and -not $pnpmCandidates.Contains($text)) { $pnpmCandidates.Add($text) }
+  }
+  if ($PnpmMjs) {
+    $facts.pnpm = $PnpmMjs
+  }
+  else {
+    $facts.pnpm = ''
+    foreach ($cand in $pnpmCandidates) {
+      if (Test-Path -LiteralPath $cand -PathType Leaf) { $facts.pnpm = $cand; break }
+    }
+    if (-not $facts.pnpm -and $pnpmCandidates.Count -gt 0) { $facts.pnpm = $pnpmCandidates[0] }
+  }
+  if (-not $facts.pnpm -or -not (Test-Path -LiteralPath $facts.pnpm -PathType Leaf)) {
+    $tried = if ($pnpmCandidates.Count -gt 0) { '；候选：' + ($pnpmCandidates -join '；') } else { '' }
+    throw ('找不到 pnpm.mjs：' + $(if ($facts.pnpm) { $facts.pnpm } else { '(未解析)' }) + $tried + '；用 -PnpmMjs 指定')
   }
   $facts.profileDir = Join-Path $facts.dshHome ('profiles\' + $facts.profile)
   return [pscustomobject]$facts
 }
 
-$script:Engine = if ($Engine) { $Engine } else { Resolve-Engine }
+$engineCandidate = if ($Engine) { $Engine } else { Resolve-Engine }
+$script:Engine = Resolve-FullPath ([string]$engineCandidate)
 if (-not (Test-Path -LiteralPath $script:Engine)) { throw ('引擎脚本不存在：' + $script:Engine) }
+$stateDirCandidate = if ($StateDir) { $StateDir } elseif ($env:DSH_RESTART_HOME) { $env:DSH_RESTART_HOME } else { Join-Path $env:LOCALAPPDATA 'dsh-restart' }
+$stateDir = Resolve-FullPath ([string]$stateDirCandidate)
 $Facts = [pscustomobject](Get-DshFacts)
 $profileDir = $Facts.profileDir
 $dshHome = $Facts.dshHome
 $nodeExe = $Facts.nodeExe
 $pnpmMjs = $Facts.pnpm
-$stateDir = if ($StateDir) { $StateDir } elseif ($env:DSH_RESTART_HOME) { $env:DSH_RESTART_HOME } else { Join-Path $env:LOCALAPPDATA 'dsh-restart' }
+$engineCtxParams = @{
+  Profile  = [string]$Facts.profile
+  DshHome  = (Resolve-FullPath ([string]$dshHome))
+  StateDir = (Resolve-FullPath ([string]$stateDir))
+}
+$engineCtxArgs = @('-Profile', [string]($engineCtxParams['Profile']), '-DshHome', [string]($engineCtxParams['DshHome']), '-StateDir', [string]($engineCtxParams['StateDir']))
 $logPath = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).log"
 # -Report 是调用方（install_plugin / 自动化）指定的结果路径：它拿不到子进程的 stamp，
 # 只能按这个路径去读。默认名只在没人指定时用。
-$resultPath = if ($Report) { $Report } else { Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).json" }
+$resultPathCandidate = if ($Report) { $Report } else { Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).json" }
+$resultPath = Resolve-FullPath ([string]$resultPathCandidate)
 $snapDir = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).snapshot"
 $noticePath = Join-Path $dshHome '.smart-restart\pending-notice.json'
 
@@ -271,7 +365,7 @@ function Set-MachineConfig {
       nodeExe     = [string]$Facts.nodeExe
     }
     $path = Join-Path $stateDir 'machine.json'
-    [System.IO.File]::WriteAllText($path, (($payload | ConvertTo-Json -Depth 4) + "`n"), [System.Text.UTF8Encoding]::new($false))
+    Write-Utf8FileAtomic -Path $path -Text (($payload | ConvertTo-Json -Depth 4) + "`n")
   } catch { }
 }
 
@@ -281,7 +375,11 @@ function Get-SpecPackageName {
     $path = $Value -replace '^(link:|file:)', ''
     $pj = Join-Path $path 'package.json'
     if (Test-Path -LiteralPath $pj) {
-      try { return (Get-Content -LiteralPath $pj -Raw | ConvertFrom-Json).name } catch { }
+      try {
+        $pkg = Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json
+        $nameProp = $pkg.PSObject.Properties['name']
+        if ($nameProp -and $nameProp.Value) { return [string]$nameProp.Value }
+      } catch { }
     }
     return $null
   }
@@ -292,7 +390,11 @@ function Get-SpecPackageName {
     if (Test-Path -LiteralPath $Value -PathType Container) {
       $pj = Join-Path $Value 'package.json'
       if (Test-Path -LiteralPath $pj) {
-        try { return (Get-Content -LiteralPath $pj -Raw | ConvertFrom-Json).name } catch { }
+        try {
+          $pkg = Get-Content -LiteralPath $pj -Raw -Encoding UTF8 | ConvertFrom-Json
+          $nameProp = $pkg.PSObject.Properties['name']
+          if ($nameProp -and $nameProp.Value) { return [string]$nameProp.Value }
+        } catch { }
       }
     }
     return $null
@@ -315,10 +417,12 @@ function Set-BundleEntry([string]$Pkg) {
   if (-not (Test-Path -LiteralPath $pjPath)) { return 'no-profile-package-json' }
   $raw = Get-Content -LiteralPath $pjPath -Raw -Encoding UTF8
   $json = $raw | ConvertFrom-Json
-  $bundles = @($json.dsh.profile.bundles)
+  $dshNode = Get-Field $json 'dsh' $null
+  $profileNode = Get-Field $dshNode 'profile' $null
+  $bundles = @(Get-Field $profileNode 'bundles' @())
   if ($bundles -contains $Pkg) { return 'already' }
 
-  $backupRoot = Join-Path $env:USERPROFILE ('.dsh\profile-backups\' + $Facts.profile + '-' + $script:Stamp)
+  $backupRoot = Join-Path $dshHome ('profile-backups\' + [string]$Facts.profile + '-' + $script:Stamp)
   New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
   Copy-Item -LiteralPath $pjPath -Destination (Join-Path $backupRoot 'package.json') -Force
 
@@ -330,16 +434,22 @@ function Set-BundleEntry([string]$Pkg) {
   $ok = $false
   try {
     $check = $next | ConvertFrom-Json
-    $after = @($check.dsh.profile.bundles)
+    $checkDsh = Get-Field $check 'dsh' $null
+    $checkProfile = Get-Field $checkDsh 'profile' $null
+    $after = @(Get-Field $checkProfile 'bundles' @())
+    $jsonDeps = Get-Field $json 'dependencies' $null
+    $checkDeps = Get-Field $check 'dependencies' $null
+    $jsonDepCount = if ($null -ne $jsonDeps) { @($jsonDeps.PSObject.Properties).Count } else { 0 }
+    $checkDepCount = if ($null -ne $checkDeps) { @($checkDeps.PSObject.Properties).Count } else { 0 }
     $ok = ($after -contains $Pkg) -and
           ($after.Count -eq $bundles.Count + 1) -and
-          ($check.name -eq $json.name) -and
-          (@($check.dependencies.PSObject.Properties).Count -eq @($json.dependencies.PSObject.Properties).Count)
+          ([string](Get-Field $check 'name' '') -eq [string](Get-Field $json 'name' '')) -and
+          ($checkDepCount -eq $jsonDepCount)
   }
   catch { $ok = $false }
 
   if (-not $ok) { return 'verify-failed' }
-  [System.IO.File]::WriteAllText($pjPath, $next, [System.Text.UTF8Encoding]::new($false))
+  Write-Utf8FileAtomic -Path $pjPath -Text $next
   return 'added'
 }
 
@@ -412,7 +522,8 @@ function Get-AuthUrlPort {
       if ((Get-Item -LiteralPath $authFile).LastWriteTime -lt $script:StopTime) { return $null }
     }
     $j = Get-Content -LiteralPath $authFile -Raw | ConvertFrom-Json
-    if ($j.port) { return [int]$j.port }
+    $port = Get-Field $j 'port' $null
+    if ($port) { return [int]$port }
   }
   catch { }
   return $null
@@ -441,10 +552,27 @@ function Get-DshListenPorts {
 
 function Test-PortServesDsh([int]$p) {
   try {
-    $r = Invoke-WebRequest -Uri "http://127.0.0.1:$p/" -TimeoutSec 3 -SkipHttpErrorCheck -ErrorAction Stop
+    $iwr = Get-Command Invoke-WebRequest -ErrorAction Stop
+    $params = @{ Uri = "http://127.0.0.1:$p/"; TimeoutSec = 3; ErrorAction = 'Stop' }
+    if ($iwr.Parameters.ContainsKey('SkipHttpErrorCheck')) {
+      $params['SkipHttpErrorCheck'] = $true
+    }
+    elseif ($iwr.Parameters.ContainsKey('UseBasicParsing')) {
+      $params['UseBasicParsing'] = $true
+    }
+    $r = Invoke-WebRequest @params
     return ($r.StatusCode -in 200, 401, 403)
   }
-  catch { return $false }
+  catch {
+    try {
+      $resp = $_.Exception.Response
+      if ($resp -and $resp.StatusCode) {
+        $code = [int]$resp.StatusCode
+        return ($code -in 200, 401, 403)
+      }
+    } catch { }
+    return $false
+  }
 }
 
 function Test-HostHealthy {
@@ -549,23 +677,77 @@ if ($CensusOnly) {
   Write-Host ("判定：quiet=${QuietSec}s，自身 sessionId='" + $(if ($SessionId) { $SessionId } else { '(未指定)' }) + "'")
   if ($Report) {
     $census = @(Get-SessionCensus | ForEach-Object { [ordered]@{ sessionId = $_.sessionId; workspace = $_.workspace; ageSec = $_.ageSec; busy = $_.busy; self = $_.self } })
-    (([ordered]@{ mode = 'census'; quietSec = $QuietSec; dshHome = $dshHome; sessions = $census } | ConvertTo-Json -Depth 5) + "`n") |
-      Set-Content -LiteralPath $Report -Encoding utf8
+    $censusPayload = [ordered]@{ mode = 'census'; quietSec = $QuietSec; dshHome = $dshHome; sessions = $census }
+    Write-Utf8FileAtomic -Path $Report -Text (($censusPayload | ConvertTo-Json -Depth 5) + "`n")
     Write-Host ("报告 $Report")
   }
   return
 }
 
 if ($RepairScope -or $CheckShadowed) {
-  $engineArgs = if ($RepairScope -or $RepairSharedScope) { @('-RepairSharedScope', '-Json') } else { @('-CheckShadowed', '-Json') }
-  if ($Confirm) {
-    $out = & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File $script:Engine @engineArgs
-    $out | ForEach-Object { Write-Host $_ }
-    exit $LASTEXITCODE
+  $modeFlag = if ($RepairScope) { '-RepairSharedScope' } else { '-CheckShadowed' }
+  $engineArgs = @($modeFlag, '-Json') + $engineCtxArgs
+  if (-not $Confirm) {
+    Write-Host '未加 -Confirm，什么都不做。将执行：'
+    Write-Host ("  {0} {1}" -f $script:Engine, ($engineArgs -join ' '))
+    return
   }
-  Write-Host '未加 -Confirm，什么都不做。将执行：'
-  Write-Host ("  {0} {1}" -f $script:Engine, ($engineArgs -join ' '))
-  return
+  $pwshExe = (Get-Process -Id $PID).Path
+  $engineResultTmp = ''
+  if ($Report) {
+    $reportDir = Split-Path -Path (Resolve-FullPath $resultPath) -Parent
+    if ($reportDir -and -not (Test-Path -LiteralPath $reportDir)) {
+      New-Item -ItemType Directory -Path $reportDir -Force | Out-Null
+    }
+    $engineResultTmp = Join-Path $reportDir ('.dsh-plugin-install-result-' + [guid]::NewGuid().ToString('N') + '.json')
+    $engineArgs += @('-ResultFile', $engineResultTmp)
+  }
+  $out = & $pwshExe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script:Engine @engineArgs
+  $code = if ($null -ne $LASTEXITCODE) { [int]$LASTEXITCODE } else { 0 }
+  $out | ForEach-Object { Write-Host $_ }
+  if ($Report) {
+    try {
+      $reportText = ''
+      if ($engineResultTmp -and (Test-Path -LiteralPath $engineResultTmp)) {
+        $reportText = [System.IO.File]::ReadAllText($engineResultTmp)
+      }
+      if ([string]::IsNullOrWhiteSpace($reportText)) {
+        $stdoutText = (@($out | ForEach-Object { [string]$_ }) -join "`n").Trim()
+        if ($stdoutText) {
+          try {
+            $parsedOut = $stdoutText | ConvertFrom-Json
+            $reportText = (($parsedOut | ConvertTo-Json -Depth 8 -Compress) + "`n")
+          } catch { $reportText = '' }
+        }
+      }
+      if (-not [string]::IsNullOrWhiteSpace($reportText)) {
+        Write-Utf8FileAtomic -Path $resultPath -Text $reportText
+      }
+      else {
+        $modeName = if ($RepairScope) { 'repair_scope' } else { 'check_shadowed' }
+        $fallback = [ordered]@{
+          mode = $modeName
+          ok = $false
+          status = 'failed'
+          exitCode = $code
+          engine = $script:Engine
+          profile = [string]$Facts.profile
+          dshHome = [string]$dshHome
+          stateDir = [string]$stateDir
+          error = 'engine did not write its result file'
+        }
+        Write-Utf8FileAtomic -Path $resultPath -Text (($fallback | ConvertTo-Json -Depth 5) + "`n")
+        if ($code -eq 0) { $code = 1 }
+      }
+    }
+    finally {
+      if ($engineResultTmp -and (Test-Path -LiteralPath $engineResultTmp)) {
+        Remove-Item -LiteralPath $engineResultTmp -Force -ErrorAction SilentlyContinue
+      }
+    }
+    Write-Host ("报告 {0}" -f $resultPath)
+  }
+  exit $code
 }
 
 if (-not $Spec) { throw '需要 -Spec（或只用 -CensusOnly / -RepairScope / -CheckShadowed）' }
@@ -591,13 +773,14 @@ if ($WhatIfPlan) {
   else { Write-Host "  6) & '$script:Engine' -Start -Profile $($Facts.profile)，然后健康校验（先取 web-auth-url.txt 的 port，退回 -Status 的 resolvedPort，${HealthSec}s）；不健康 → 回滚再起" }
   Write-Host "  7) 写结果 $resultPath"
   if ($Report) {
-    (([ordered]@{
+    $planPayload = [ordered]@{
         mode = 'plan'; spec = $Spec; package = $pkgName; profile = $Facts.profile; hostKind = $Facts.hostKind
         dshHome = $dshHome; profileDir = $profileDir; engine = $script:Engine; nodeExe = $nodeExe; pnpm = $pnpmMjs
         appRoot = $Facts.appRoot; snapshot = $snapDir; result = $resultPath; log = $logPath
         quietSec = $QuietSec; waitQuietSec = $WaitQuietSec; healthSec = $HealthSec; bundle = [bool]$Bundle
         steps = @('gate', 'snapshot', 'notice', 'stop', 'pnpm-add', 'landed', 'check-shadowed', 'start', 'health')
-      } | ConvertTo-Json -Depth 5) + "`n") | Set-Content -LiteralPath $Report -Encoding utf8
+      }
+    Write-Utf8FileAtomic -Path $Report -Text (($planPayload | ConvertTo-Json -Depth 5) + "`n")
     Write-Host ("报告 $Report")
   }
   return
@@ -609,19 +792,42 @@ if (-not $Confirm) {
 }
 
 if ($Detach) {
-  $idArg = if ($SessionId) { ' -SessionId "{0}"' -f $SessionId } else { '' }
-  $bundleArg = if ($Bundle) { ' -Bundle' } else { '' }
-  # 宿主侧调用方（install_plugin）拿不到子进程的 stamp，必须把报告路径显式传下去，
-  # 否则它只能去 stateDir 里猜最新文件。
-  $reportArg = if ($Report) { ' -Report "{0}"' -f $Report } else { '' }
   $outLog = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).out.log"
   $runner = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).run.cmd"
+  $pwshExe = (Get-Process -Id $PID).Path
+
+  # 宿主侧调用方（install_plugin）拿不到子进程的 stamp，必须把最终解析出的
+  # home/profile/state/report 与引擎、node、pnpm 路径都显式传给子进程；否则
+  # 子进程重新探测，自定义值会丢，甚至写到另一个默认报告文件。
+  $childArgs = @(
+    '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', (Resolve-FullPath ([string]$PSCommandPath)),
+    '-Spec', [string]$Spec, '-Confirm', '-Reason', [string]$Reason,
+    '-Profile', [string]$Facts.profile,
+    '-DshHome', (Resolve-FullPath ([string]$dshHome)),
+    '-StateDir', (Resolve-FullPath ([string]$stateDir)),
+    '-Engine', (Resolve-FullPath ([string]$script:Engine)),
+    '-NodeExe', (Resolve-FullPath ([string]$nodeExe)),
+    '-PnpmMjs', (Resolve-FullPath ([string]$pnpmMjs)),
+    '-HealthSec', [string]$HealthSec,
+    '-Report', (Resolve-FullPath ([string]$resultPath))
+  )
+  if ($SessionId) { $childArgs += @('-SessionId', [string]$SessionId) }
+  if ($Bundle) { $childArgs += '-Bundle' }
+  if ($Force) { $childArgs += '-Force' }
+  if ($OnDemand) { $childArgs += '-OnDemand' }
+  if ($SkipHealth) { $childArgs += '-SkipHealth' }
+  if ($PSBoundParameters.ContainsKey('PnpmTimeoutSec')) { $childArgs += @('-PnpmTimeoutSec', [string]$PnpmTimeoutSec) }
+  if ($PSBoundParameters.ContainsKey('QuietSec')) { $childArgs += @('-QuietSec', [string]$QuietSec) }
+  if ($PSBoundParameters.ContainsKey('WaitQuietSec')) { $childArgs += @('-WaitQuietSec', [string]$WaitQuietSec) }
 
   # 用 .cmd 落地再执行，避免 cmd 的嵌套引号解析问题
+  $cmdChildLine = @($childArgs | ForEach-Object { ConvertTo-CmdLineArg ([string]$_) -ForCmdFile }) -join ' '
   $body = @(
     '@echo off',
-    ('pwsh -NoProfile -ExecutionPolicy Bypass -File "{0}" -Spec "{1}" -Confirm -Reason "{2}" -Profile "{3}" -HealthSec {4}{5}{6}{8} > "{7}" 2>&1' -f `
-      $PSCommandPath, $Spec, $Reason, $Facts.profile, $HealthSec, $idArg, $bundleArg, $outLog, $reportArg)
+    ('{0} {1} > {2} 2>&1' -f `
+      (ConvertTo-CmdLineArg $pwshExe -ForCmdFile),
+      $cmdChildLine,
+      (ConvertTo-CmdLineArg $outLog -ForCmdFile))
   ) -join "`r`n"
   [System.IO.File]::WriteAllBytes($runner, (New-Object System.Text.ASCIIEncoding).GetBytes($body + "`r`n"))
 
@@ -638,9 +844,8 @@ if ($Detach) {
   if (-not $launched) {
     if (-not $TaskName) { $TaskName = "DSH Plugin Install $($script:Stamp)" }
     try {
-      $pwshExe = (Get-Process -Id $PID).Path
-      $argLine = '-NoProfile -ExecutionPolicy Bypass -File "{0}" -Spec "{1}" -Confirm -Reason "{2}" -TaskName "{3}" -Profile "{4}" -HealthSec {5}{6}{7}{8}' -f `
-        $PSCommandPath, $Spec, $Reason, $TaskName, $Facts.profile, $HealthSec, $idArg, $bundleArg, $reportArg
+      $taskArgs = @($childArgs) + @('-TaskName', [string]$TaskName)
+      $argLine = @($taskArgs | ForEach-Object { ConvertTo-CmdLineArg ([string]$_) }) -join ' '
       Register-ScheduledTask -TaskName $TaskName -Action (New-ScheduledTaskAction -Execute $pwshExe -Argument $argLine) `
         -Trigger (New-ScheduledTaskTrigger -Once -At (Get-Date).AddYears(1)) -Force | Out-Null
       Start-ScheduledTask -TaskName $TaskName
@@ -652,7 +857,7 @@ if ($Detach) {
 
   if ($launched) {
     Write-Host "已脱离启动（脚本 $runner）"
-    if ($Report) { Write-Host "结果 $Report；日志 $outLog" } else { Write-Host "结果 $resultPath；日志 $outLog" }
+    Write-Host ("结果 {0}；日志 {1}" -f $resultPath, $outLog)
     Write-Host '宿主会停一次再起来，本轮对话会断 —— 需要先约一次唤醒'
   }
   else {
@@ -689,7 +894,7 @@ try {
         spec = $Spec; status = 'aborted'; stage = 'gate'; steps = $steps
         startedAt = $startedAt; finishedAt = (Get-Date).ToString('o'); log = $logPath
       }
-      $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resultPath -Encoding utf8
+      Write-Utf8FileAtomic -Path $resultPath -Text (($result | ConvertTo-Json -Depth 5) + "`n")
       Write-Log "结果 $resultPath"
       exit 2
     }
@@ -713,7 +918,7 @@ try {
   # 2) 停机（-OnDemand：调用方已经停过，这里不能重复 -Stop）
   if (-not $OnDemand) {
     Write-Log '停止宿主'
-    & $script:Engine -Stop -Profile $Facts.profile
+    & $script:Engine -Stop @engineCtxParams
     $script:StopTime = Get-Date
     $steps.Add([pscustomobject]@{ step = 'stop'; code = $LASTEXITCODE })
   }
@@ -770,7 +975,10 @@ try {
       $verOk = $false
       $pkgJson = Join-Path $profileDir "node_modules\$pkgName\package.json"
       if (Test-Path -LiteralPath $pkgJson) {
-        try { $j = Get-Content -LiteralPath $pkgJson -Raw | ConvertFrom-Json; $verOk = [bool]$j.version } catch { }
+        try {
+          $j = Get-Content -LiteralPath $pkgJson -Raw | ConvertFrom-Json
+          $verOk = [bool](Get-Field $j 'version' '')
+        } catch { }
       }
       $landed = ($dirOk -and $verOk)
       Write-Log ("落盘检查 {0}：目录={1} 版本={2}" -f $pkgName, $dirOk, $(if ($verOk) { '可读' } else { '缺失/不可读' }))
@@ -797,10 +1005,10 @@ catch {
 finally {
   # 5) 查遮蔽（每次安装后都查：pnpm 很容易把旧版基础包提升进 profile）
   Write-Log '查遮蔽'
-  try { & $script:Engine -CheckShadowed -Profile $Facts.profile | Out-Null } catch { Write-Log ('CheckShadowed 失败：' + $_.Exception.Message) }
+  try { & $script:Engine -CheckShadowed @engineCtxParams | Out-Null } catch { Write-Log ('CheckShadowed 失败：' + $_.Exception.Message) }
   if ($RepairScope) {
     Write-Log '重建共享投影'
-    try { & $script:Engine -RepairSharedScope -Profile $Facts.profile | Out-Null } catch { Write-Log ('RepairSharedScope 失败：' + $_.Exception.Message) }
+    try { & $script:Engine -RepairSharedScope @engineCtxParams | Out-Null } catch { Write-Log ('RepairSharedScope 失败：' + $_.Exception.Message) }
   }
 
   # 6) 拉起 + 健康校验（不健康则回滚再起一次）
@@ -808,7 +1016,7 @@ finally {
   $health = $null
   if (-not $OnDemand) {
     Write-Log '拉起宿主'
-    try { & $script:Engine -Start -Profile $Facts.profile | Out-Null } catch { Write-Log ('拉起失败：' + $_.Exception.Message) }
+    try { & $script:Engine -Start @engineCtxParams | Out-Null } catch { Write-Log ('拉起失败：' + $_.Exception.Message) }
   }
   else { Write-Log '跳过拉起（-OnDemand：调用方负责）' }
   $health = Test-HostHealthy
@@ -819,7 +1027,7 @@ finally {
     Write-Log '拉起后不健康 —— 回滚到快照并重起'
     $rollbackOk = Restore-Snapshot
     if (-not $OnDemand) {
-      try { & $script:Engine -Start -Profile $Facts.profile | Out-Null } catch { Write-Log ('二次拉起失败：' + $_.Exception.Message) }
+      try { & $script:Engine -Start @engineCtxParams | Out-Null } catch { Write-Log ('二次拉起失败：' + $_.Exception.Message) }
     }
     $health = Test-HostHealthy
     Write-Log ("回滚后健康 = {0}（端口 {1}）" -f $health, $script:HealthyPort)
@@ -855,7 +1063,7 @@ finally {
     finishedAt = (Get-Date).ToString('o')
     log        = $logPath
   }
-  $result | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath $resultPath -Encoding utf8
+  Write-Utf8FileAtomic -Path $resultPath -Text (($result | ConvertTo-Json -Depth 5) + "`n")
   Write-Log "结果 $resultPath"
 
   if ($TaskName) {

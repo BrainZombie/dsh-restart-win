@@ -2,7 +2,7 @@
 
 **A Windows-only, verify-before-you-stop restart engine for a DSH host.** It boots a throw-away instance in a temporary home on a free port, proves that this configuration can come up, and only then touches the instance that is serving you. The stop and the launch run from a detached supervisor or a scheduled task, so the host dying cannot take the executor with it.
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2 · MIT
 
 English | [中文](README.zh.md)
 
@@ -62,8 +62,8 @@ It does not provide "return to the previous conversation after the restart": the
 |---|---|---|
 | OS | Windows 10 / 11 | The engine targets Windows only; elsewhere there is no PowerShell and the tools fail with an explicit error |
 | PowerShell | `pwsh` 7.4+ | A verified restart needs `Start-Process -Environment`. With only 5.1, `-Status` / `-DryRun` / `-Stop` / `-Start` / `-Fast` work, and any action that needs deep verification aborts before the stop with exit code 2 `engine-requires-pwsh` |
-| Node.js | ≥ 20 | The host's own runtime; the detached launcher `lib/delayed-spawn.mjs` runs on the same `node` |
-| DSH | 0.2.x (`>=0.2.1-rc.1 <0.3.0-0`) | See `dsh.compatibility` in `package.json` |
+| Node.js | ≥ 20 | The plugin itself runs on Node ≥ 20, and the detached launcher `lib/delayed-spawn.mjs` uses the host's `node`. DSH Desktop 0.3.0-rc.2 bundles Node 24.22.3 (runtime requirement `^24.22.3 \|\| >=26.13.1`) and has no `resources/runtime/bin/node.exe` (only `node\node.cmd`) |
+| DSH | 0.2.x and 0.3.0-rc.2 (`>=0.2.1-rc.1 <0.3.0-0 \|\| 0.3.0-rc.2`) | See `dsh.compatibility` in `package.json`; other 0.3.x releases are not claimed |
 | Rights | Able to terminate the host process | Usually no elevation for a host started by the same user; the scheduled task registers as `HighestAvailable` |
 
 ---
@@ -135,6 +135,8 @@ Useful switches: `-SkipPluginAdd` (you already ran `pnpm link`: skips `dsh plugi
 
 `install.ps1` does **not** restart the host for you.
 
+The related `scripts\dsh-plugin-install.ps1` repair path gets a budget of at least 10 minutes for a full shared-projection rebuild, `-CheckShadowed` is safe under `Set-StrictMode` (missing JSON fields no longer throw), and custom `-DshHome` / `-Profile` / `-StateDir` / `-Report` values are passed through to the engine and report file.
+
 ### 4.4 Restart the host (you do this)
 
 The new tools are registered when the host starts. Perform that restart yourself: trigger one from a session, or close the host and start it again.
@@ -190,6 +192,8 @@ dsh-restart-win -Record -RecordCommand '"C:\<app>\DeepSeek Harness.exe"' -Record
 ```
 
 `-Preflight` on a desktop profile boots the Electron host entry directly (Node mode + isolated home), so it validates the same plugin stack without touching the running app.
+
+In DSH Desktop 0.3.0-rc.2 the authenticated host (`dsh-desktop-host`) requires a parent IPC `desktop-auth` handshake before it starts; a bare Node-mode launch exits 0 with no host. The handshake version comes from `desktop-runtime.json` (`release.hostProtocolVersion`, 5 in 0.3.0-rc.2). Deep verification on protocol ≥ 5 runs through the Node IPC helper `lib/desktop-verify.mjs`, which performs that handshake; the old direct launch path is retained for 0.2. The authentication secret travels only over the IPC channel and never appears in argv, environment variables, logs or result files.
 
 Two checks sit in front of a desktop restart that replaces a running instance, both before the old instance is touched: `gui-smoke`
 starts the real Electron **main** process against a temporary `--user-data-dir` (the isolated host entry
@@ -265,6 +269,8 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 ### 4.8 Two install layouts: `app.asar` and unpacked `resources\app`
 
 Some patching tools (bridges that rewrite the desktop bundle) replace `resources\app.asar` with an unpacked `resources\app\dsh` directory. The engine detects both: it looks for the asar file first, then for `resources\app\dsh`, and uses whichever exists for discovery, deep verification and the shared-scope repair. `-Status` reports the instance either way; a missing `app.asar` alone is no longer treated as "desktop runtime missing".
+
+`-RepairSharedScope` (also run automatically before a desktop launch) rebuilds `<DSH_HOME>\profiles\node_modules` against the `sha256` manifest in `dsh/desktop-runtime.json` from either the asar or the unpacked layout. It compares file content, not just size, writes changed files atomically, and moves stale or extra files into a quarantine backup directory instead of deleting them. Missing sources, unreadable manifest entries or any write error fail closed; with `-DryRun` it reports the plan and makes no writes.
 
 ## 5. The four tools
 
@@ -353,12 +359,12 @@ The `%LOCALAPPDATA%\dsh-restart\bin\dsh-restart-win.cmd` shim that `install.ps1`
 |---|---|---|
 | `-Status` | — | Read-only status |
 | `-DryRun` | — | Rehearse without side effects |
-| `-Start` | — | Launch only (cold start); writes no resume notice |
+| `-Start` | — | Launch only (cold start); writes no resume notice and never stops an already-running instance |
 | `-Stop` | — | Stop only (mutually exclusive with `-Start`) |
 | `-Json` | — | Emit a single JSON object on stdout |
 | `-Fast` | — | Skip deep verification |
 | `-SkipGuiProbe` | — | Skip the pre-stop main-process smoke test (gui-smoke); it skips the check, not the real launch environment |
-| `-ForceUnverified` | — | With `-Fast`, explicitly accept an unverified stop |
+| `-ForceUnverified` | — | With `-Fast`, explicitly accept an unverified stop; the human override when the verification a full restart requires cannot run |
 | `-ForceStorage` | — | Continue even when the storage preflight fails (only after you have decided the `workspace` domain is already broken and you are repairing it by hand) |
 | `-VerifyOnly` | — | Deep verification only |
 | `-Preflight` | — | Equivalent to `-VerifyOnly` |
@@ -371,7 +377,7 @@ The `%LOCALAPPDATA%\dsh-restart\bin\dsh-restart-win.cmd` shim that `install.ps1`
 | `-NoWait` | — | Do not linger at the end: skip the 20 s boot-token wait and scan once |
 | `-Profile` | string | DSH profile (default `web`) |
 | `-HostKind` | `auto` / `web` / `desktop` | Host shape; `auto` detects DSH Desktop and otherwise stays on `dsh web` |
-| `-RepairSharedScope` | — | Rebuild `<DSH_HOME>\profiles\node_modules` (the base-package projection the desktop host resolves `@deepseek-ai/*` from) out of the installed `app.asar`, then exit. Use it when the app no longer starts and its crash log lists base packages as `ERR_MODULE_NOT_FOUND`. With `-DryRun` it only reports the source layout and the current file count — nothing is written |
+| `-RepairSharedScope` | — | Rebuild `<DSH_HOME>\profiles\node_modules` (the base-package projection the desktop host resolves `@deepseek-ai/*` from) from the installed `app.asar` or unpacked `dsh` tree, then exit. Every file is verified against the `dsh/desktop-runtime.json` sha256 manifest and compared by content (not size); changed files are written atomically, stale/extra files are quarantined to a backup instead of deleted, and missing manifest/source or write errors fail closed. With `-DryRun` it makes no writes |
 | `-CheckShadowed` | — | Move any `@deepseek-ai/*` inside the profile whose version differs from the app's own copy into `.stale-packages` (that shadowing makes the `settings` service never register: the app shows *Web RPC failed* and six plugins stay pending) |
 | `-Port` | int | Host port (default `3080`; also names the mutex) |
 | `-BindHost` | string | Probe address (default `127.0.0.1`). It does **not** change the host's listen address — see §8 |
@@ -385,6 +391,8 @@ The `%LOCALAPPDATA%\dsh-restart\bin\dsh-restart-win.cmd` shim that `install.ps1`
 | `-TaskName` | string | Scheduled-task name (default `DSH Restart`) |
 | `-VerifyTempRoot` | path | Temp root for the isolated verification instance (default `%TEMP%`) |
 | `-DoNotTouchDshHome` | — | Compatibility switch: no branch consumes it, so it behaves as a no-op |
+
+`-Start` is launch-only: when an instance is already running it leaves that instance untouched. A full restart fails closed whenever its required verification cannot run; the only bypass is the explicit `-Fast -ForceUnverified` pair. Before stopping, the engine re-checks the target process identity (fresh pid, start time and parent chain) so a pid reused during verification is not killed.
 
 ---
 
@@ -637,7 +645,9 @@ Look at three places first: the tool's `error` (or the CLI's stderr), the last l
 
 **The app shows *应用无法启动/Web RPC failed* although the host is listening.** A third-party install can hoist an older `@deepseek-ai/dsh-settings` (or another base package) into the profile's `node_modules`, shadowing the app's copy; the `settings` service then never registers and the welcome window's RPC fails. Run `dsh-restart-win -CheckShadowed` (the engine also does it before every launch and moves the offenders to `.stale-packages`).
 
-**The app no longer starts at all, and its host crash log lists base packages as `ERR_MODULE_NOT_FOUND`.** The desktop host resolves `@deepseek-ai/*` from `<DSH_HOME>\profiles\node_modules` — a projection of `app.asar\dsh\node_modules` — and a profile `pnpm install` can prune it. Run `dsh-restart-win -RepairSharedScope` (rebuilds it from the installed `app.asar`); the engine also repairs it automatically before it launches the app. A fresh empty profile fails the same way, so this is not a corrupted profile.
+**The app no longer starts at all, and its host crash log lists base packages as `ERR_MODULE_NOT_FOUND`.** The desktop host resolves `@deepseek-ai/*` from `<DSH_HOME>\profiles\node_modules` — a projection of the installed `app.asar` (or unpacked `resources\app\dsh`) — and a profile `pnpm install` can prune it or leave old/new files mixed. Run `dsh-restart-win -RepairSharedScope`: it rebuilds the projection against the `dsh/desktop-runtime.json` sha256 manifest, compares file content (not size), writes atomically, quarantines stale/extra files to a backup rather than deleting them, and fails closed on missing sources or manifest errors; `-DryRun` makes no writes. The engine also repairs it automatically before it launches the app. A fresh empty profile fails the same way, so this is not a corrupted profile.
+
+**DSH Desktop 0.3.0-rc.2: the launch immediately exits 0 with no logs.** The 0.3 desktop host (`dsh-desktop-host`) requires the parent IPC `desktop-auth` handshake; a bare Node-mode launch exits cleanly without starting a host. Deep verification handles this through `lib/desktop-verify.mjs`; do not substitute a manual launch of the host entry.
 
 | Symptom / exit code | Cause | Action |
 |---|---|---|
