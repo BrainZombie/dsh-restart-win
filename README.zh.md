@@ -2,7 +2,7 @@
 
 **Windows 专用、先验证后停机的 DSH 宿主重启引擎。** 它先在一个临时 home + 空闲端口上真启一个一次性实例，证明这次的配置组合能起得来，才允许碰正在服务的那个实例；停机由计划任务或分离进程执行，宿主死掉不会带走执行者。
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2 · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 · MIT
 
 [English](README.md) | 中文
 
@@ -63,7 +63,7 @@
 | 操作系统 | Windows 10 / 11 | 引擎只面向 Windows；在其它平台上没有可用的 PowerShell，工具会直接报错 |
 | PowerShell | `pwsh` 7.4+ | 验证型重启需要 `Start-Process -Environment`。只有 5.1 时，`-Status`/`-DryRun`/`-Stop`/`-Start`/`-Fast` 可用，需要深度验证的动作会以退出码 2 `engine-requires-pwsh` 在停机前中止 |
 | Node.js | ≥ 20 | 插件本身要求 Node ≥ 20，分离执行器 `lib/delayed-spawn.mjs` 也沿用宿主的 `node`。DSH Desktop 0.3.0-rc.2 自带 Node 24.22.3（运行时要求 `^24.22.3 \|\| >=26.13.1`），且不再有 `resources/runtime/bin/node.exe`（只有 `node\node.cmd`） |
-| DSH | 0.2.x 与 0.3.0-rc.2（`>=0.2.1-rc.1 <0.3.0-0 \|\| 0.3.0-rc.2`） | 见 `package.json` 的 `dsh.compatibility`；不宣称兼容其它 0.3.x 版本 |
+| DSH | 0.2.x 与 0.3.0-rc.2–rc.4（`>=0.2.1-rc.1 <0.4.0-0`） | 见 `package.json` 的 `dsh.compatibility`；不宣称兼容 0.3.0 正式版及更晚的 0.3.x 版本 |
 | 权限 | 能终止宿主进程 | 同一个用户启动的宿主通常无需提权；计划任务按 `HighestAvailable` 注册 |
 
 ---

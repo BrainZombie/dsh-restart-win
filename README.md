@@ -2,7 +2,7 @@
 
 **A Windows-only, verify-before-you-stop restart engine for a DSH host.** It boots a throw-away instance in a temporary home on a free port, proves that this configuration can come up, and only then touches the instance that is serving you. The stop and the launch run from a detached supervisor or a scheduled task, so the host dying cannot take the executor with it.
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2 · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 · MIT
 
 English | [中文](README.zh.md)
 
@@ -63,7 +63,7 @@ It does not provide "return to the previous conversation after the restart": the
 | OS | Windows 10 / 11 | The engine targets Windows only; elsewhere there is no PowerShell and the tools fail with an explicit error |
 | PowerShell | `pwsh` 7.4+ | A verified restart needs `Start-Process -Environment`. With only 5.1, `-Status` / `-DryRun` / `-Stop` / `-Start` / `-Fast` work, and any action that needs deep verification aborts before the stop with exit code 2 `engine-requires-pwsh` |
 | Node.js | ≥ 20 | The plugin itself runs on Node ≥ 20, and the detached launcher `lib/delayed-spawn.mjs` uses the host's `node`. DSH Desktop 0.3.0-rc.2 bundles Node 24.22.3 (runtime requirement `^24.22.3 \|\| >=26.13.1`) and has no `resources/runtime/bin/node.exe` (only `node\node.cmd`) |
-| DSH | 0.2.x and 0.3.0-rc.2 (`>=0.2.1-rc.1 <0.3.0-0 \|\| 0.3.0-rc.2`) | See `dsh.compatibility` in `package.json`; other 0.3.x releases are not claimed |
+| DSH | 0.2.x and 0.3.0-rc.2–rc.4 (`>=0.2.1-rc.1 <0.4.0-0`) | See `dsh.compatibility` in `package.json`; 0.3.0 final and later 0.3.x releases are not claimed |
 | Rights | Able to terminate the host process | Usually no elevation for a host started by the same user; the scheduled task registers as `HighestAvailable` |
 
 ---
