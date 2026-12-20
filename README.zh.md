@@ -267,9 +267,11 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 **边界**：只扫描每个会话最近 400 条事件，历史很长但最新就是 `turn/start` 的会话能正确识别；极长的静默回合若中间没有任何事件且起点被挤出 400 条窗口，会被当成空闲——属于可接受的观测误差，停止按钮只是兜底，不替代原生入口。
 
 
-### 4.8 两种安装布局：`app.asar` 与解包后的 `resources\app`
+### 4.8 三种安装布局：`app.asar`、`app.asar + dsh-runtime` 与解包后的 `resources\app`
 
 有些补丁/bridge 工具会把 `resources\app.asar` 解成真实目录 `resources\app\dsh`。引擎两种都认：先看 asar 文件，没有再找 `resources\app\dsh`，发现、深度验证、共享投影重建都按实际存在的那一种走。`-Status` 在两种布局下都能报出实例；不会再因为「app.asar 不存在」就判定桌面运行时缺失。
+
+桌面 host 堆补丁（把 host 换成随包官方 `node.exe`，并把 `/dsh` 解到 `resources\dsh-runtime`）会保留 `app.asar`，但 `/lib/main.js` 改为加载 `resources\dsh-runtime`。引擎会读取 `app.asar` 的 `main.js`，确认其指向 `dsh-runtime` 且入口文件存在时，自动把 `resources\dsh-runtime` 当作运行时目录，`-Status` / `-Stop` / 重启仍能发现官方 Node 宿主。
 
 `-RepairSharedScope`（拉起桌面版前也会自动执行）按 `dsh/desktop-runtime.json` 里的 `sha256` 清单从 asar 或解包目录重建 `<DSH_HOME>\profiles\node_modules`：逐文件比对**内容**而不只看大小，改动原子写入，陈旧/多余文件移入隔离备份目录而不是直接删除；清单或源文件缺失、读取或写入出错一律 fail-closed；`-DryRun` 只报告计划、不写盘。
 

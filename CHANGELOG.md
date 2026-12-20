@@ -1,5 +1,9 @@
 # 变更记录
 
+## 0.6.13 — 识别 heap 补丁后的桌面运行时目录
+
+2026-12-20。桌面 host 堆上限补丁（把 host 从 Electron Node 模式换成随包官方 `node.exe`，运行时解到 `resources\dsh-runtime`）会保留 `resources\app.asar`，但宿主命令行不再包含 `app.asar\dsh`。`Get-DesktopPaths` 现在读取 asar 里 `/lib/main.js`，确认其指向 `join(process.resourcesPath, "dsh-runtime")` 且入口存在时，把 `resources\dsh-runtime` 作为 `runtimeDir`/`entry`；`-Status`、`-Stop`、重启与实例身份复核继续能发现官方 Node 宿主，老的 asar / unpacked 布局不受影响。
+
 ## 0.6.12 — 兼容范围扩到 DSH 0.3.0-rc.3 / rc.4
 
 2026-12-20。`engines.dsh` 与 `dsh.compatibility.dsh` 统一为 `>=0.2.1-rc.1 <0.4.0-0`，不再只宣称 0.2.x 与 0.3.0-rc.2。rc.3 / rc.4 下继续使用 0.3 的桌面 IPC 握手与共享投影重建路径；完整测试与真实重启验收均通过。

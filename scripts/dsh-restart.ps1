@@ -3148,6 +3148,42 @@ function Read-AsarIndex([string]$AsarPath) {
   } finally { $fs.Dispose() }
 }
 
+function Test-AsarMainUsesRuntimeDir([string]$AsarPath, [string]$RuntimeDirName) {
+  <#
+    检测社区 heap 补丁布局：app.asar 里的 /lib/main.js 被改成从
+    process.resourcesPath 下的独立运行时目录（resources\dsh-runtime）启动宿主。
+    只读 main.js 本体并按精确片段判断，避免仅凭目录存在就误认（回滚后残留的 dsh-runtime）。
+  #>
+  if (-not $AsarPath -or -not $RuntimeDirName) { return $false }
+  if (-not (Test-Path -LiteralPath $AsarPath -PathType Leaf)) { return $false }
+  try {
+    $idx = Read-AsarIndex $AsarPath
+    $entry = $idx.Index
+    foreach ($seg in @('files', 'lib', 'files', 'main.js')) {
+      $entry = Get-JsonField $entry $seg
+      if ($null -eq $entry) { return $false }
+    }
+    $size = [int64]$entry.size
+    $offset = [int64]$entry.offset
+    if ($size -le 0 -or $size -gt 33554432) { return $false }
+    $buf = New-Object byte[] ([int]$size)
+    $fs = [System.IO.File]::OpenRead($AsarPath)
+    try {
+      [void]$fs.Seek([int64]$idx.DataStart + $offset, [System.IO.SeekOrigin]::Begin)
+      $read = 0
+      while ($read -lt $size) {
+        $want = [int][Math]::Min([int64]($size - $read), 1048576)
+        $n = $fs.Read($buf, $read, $want)
+        if ($n -le 0) { break }
+        $read += $n
+      }
+      if ($read -ne $size) { return $false }
+    } finally { $fs.Dispose() }
+    $text = [System.Text.Encoding]::UTF8.GetString($buf)
+    return $text.Contains('join(process.resourcesPath, "' + $RuntimeDirName + '")')
+  } catch { return $false }
+}
+
 function Test-SameFileContent {
   <#
     逐字节比较两个文件；大小相同但内容不同（升级后同尺寸的入口/配置）必须判定为不同。
@@ -4273,16 +4309,24 @@ function Resolve-GlobalPnpm {
 
 function Get-DesktopPaths([string]$MainPath) {
   # 桌面版的目录形状（全部从可执行文件位置推导，不猜安装路径）。
-  # 两种布局都要支持：
-  #   asar     ：resources\app.asar 是文件，运行时代码在 asar 里（官方原版）
-  #   unpacked ：resources\app\dsh 是真实目录（bridge/补丁工具会把 asar 解开，
-  #              2026-11-18 本机实测：app.asar 被改名为 app.asar.before-bridge，宿主从 resources\app\dsh 启动）
+  # 三种布局都要支持：
+  #   asar       ：resources\app.asar 是文件，运行时代码在 asar 里（官方原版）
+  #   asar+split ：heap 补丁把 host 换成官方 node.exe，运行时从 resources\dsh-runtime 加载
+  #                （app.asar 仍在，只是 /lib/main.js 的 Launcher 指向独立目录）
+  #   unpacked   ：resources\app\dsh 是真实目录（bridge/补丁工具会把 asar 解开，
+  #                2026-11-18 本机实测：app.asar 被改名为 app.asar.before-bridge，宿主从 resources\app\dsh 启动）
   $appRoot  = Split-Path -Path $MainPath -Parent
   $asar     = Join-Path $appRoot 'resources\app.asar'
   $unpacked = Join-Path $appRoot 'resources\app\dsh'
+  $splitRuntime = Join-Path $appRoot 'resources\dsh-runtime'
+  $splitEntry = Join-Path $splitRuntime 'node_modules\@deepseek-ai\dsh-desktop-host\lib\index.js'
   $runtimeDir = $null
   if (Test-Path -LiteralPath $asar -PathType Leaf) {
-    $runtimeDir = Join-Path $appRoot 'resources\app.asar\dsh'
+    if ((Test-Path -LiteralPath $splitEntry -PathType Leaf) -and (Test-AsarMainUsesRuntimeDir $asar 'dsh-runtime')) {
+      $runtimeDir = $splitRuntime
+    } else {
+      $runtimeDir = Join-Path $appRoot 'resources\app.asar\dsh'
+    }
   } elseif (Test-Path -LiteralPath $unpacked -PathType Container) {
     $runtimeDir = $unpacked
   } else {

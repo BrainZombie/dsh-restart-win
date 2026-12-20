@@ -266,9 +266,11 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 **Limits**: only the last 400 events per session are scanned; a very long silent turn whose `turn/start` fell out of that window is reported as idle. The panel is a fallback, not a replacement for the native control.
 
 
-### 4.8 Two install layouts: `app.asar` and unpacked `resources\app`
+### 4.8 Three install layouts: `app.asar`, `app.asar + dsh-runtime`, and unpacked `resources\app`
 
 Some patching tools (bridges that rewrite the desktop bundle) replace `resources\app.asar` with an unpacked `resources\app\dsh` directory. The engine detects both: it looks for the asar file first, then for `resources\app\dsh`, and uses whichever exists for discovery, deep verification and the shared-scope repair. `-Status` reports the instance either way; a missing `app.asar` alone is no longer treated as "desktop runtime missing".
+
+The community desktop-host heap patch keeps `app.asar` but rewrites `/lib/main.js` to launch the bundled official `node.exe` against an extracted `resources\dsh-runtime` tree. The engine reads `/lib/main.js` from the asar and, when it points at `dsh-runtime` and the entry exists, treats `resources\dsh-runtime` as the runtime directory; `-Status`, `-Stop`, restart and instance identity checks still discover the official-Node host.
 
 `-RepairSharedScope` (also run automatically before a desktop launch) rebuilds `<DSH_HOME>\profiles\node_modules` against the `sha256` manifest in `dsh/desktop-runtime.json` from either the asar or the unpacked layout. It compares file content, not just size, writes changed files atomically, and moves stale or extra files into a quarantine backup directory instead of deleting them. Missing sources, unreadable manifest entries or any write error fail closed; with `-DryRun` it reports the plan and makes no writes.
 
