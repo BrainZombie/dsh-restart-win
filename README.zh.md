@@ -202,7 +202,7 @@ Electron **主进程**（只验隔离宿主入口，证明不了壳自己的启�
 是崩溃**记录**而不是真崩溃 —— 但读它的是生产函数、进程是真的、userData 是隔离的。`-Preflight`
 下看门狗没反应会在停机前中止；普通重启只记 warn。
 
-冷启动时没有识别到 `dsh-desktop-host` 宿主，但同一 Desktop exe 的 Electron **主进程**仍活着（通常没有窗口/renderer/宿主），它仍占着 userData 单实例/缓存锁，新实例会以 `ready-failed:exited` rc=8 退出。引擎会在拉起前按精确 exe 路径识别它，排除 Chromium `--type=` 子进程与 `--user-data-dir=` 隔离实例，复核创建时间后回收进程树（`stale-gui` 步骤）；失败 fail-closed 返回 rc=6。`-DryRun` 只报告不回收。
+冷启动时没有识别到 `dsh-desktop-host` 宿主，但同一 Desktop exe 的 Electron **主进程**仍活着（通常没有窗口/renderer/宿主），它仍占着 userData 单实例/缓存锁，新实例会以 `ready-failed:exited` rc=8 退出。引擎会在拉起前按精确 exe 路径识别它，排除 Chromium `--type=` 子进程与 `--user-data-dir=` 隔离实例，复核创建时间后回收进程树（`stale-gui` 步骤）；失败 fail-closed 返回 rc=6。`-DryRun` 只报告不回收。该分支只在 `HostKind=desktop`（exe 安装的桌面形态）启用；npm 安装的 web profile 没有 Electron 壳，继续走原有端口发现/停机/拉起路径，互不影响。
 
 
 ### 4.7 右栏面板

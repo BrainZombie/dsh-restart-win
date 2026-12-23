@@ -6667,6 +6667,8 @@ try {
   if (-not $Start) { Backup-ProfileConfig }
 
   # ---- 7. 停机
+  # 残留 Electron 壳只存在于 exe 安装的桌面形态；npm 安装的 web 形态没有 Electron 壳，
+  # 永远走原有端口发现/停机路径，不进入下面的 stale-shell 分支。
   if ($Start) {
     Add-Step 'stop' '-Start 仅拉起：不执行停机（start-only never stops）' 'skip'
     if ($script:HostKind -eq 'desktop' -and -not $script:TargetPid) {

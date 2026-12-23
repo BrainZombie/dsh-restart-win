@@ -210,6 +210,8 @@ single-instance/cache lock. The engine finds it by exact executable path, ignore
 children and isolated `--user-data-dir=` probes, re-checks its creation time, and stops its tree
 before launch (step `stale-gui`). Without this, launch can fail with `Unable to move the cache:
 拒绝访问 (0x5)` followed by `ready-failed:exited` (rc=8). `-DryRun` only reports it.
+This cleanup is desktop-only; an npm-installed `web` profile has no Electron shell and keeps the
+existing port-based discovery, stop and launch path unchanged.
 
 
 ### 4.7 The sidebar panel

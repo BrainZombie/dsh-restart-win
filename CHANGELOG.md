@@ -8,7 +8,7 @@
 
 - 新增 `Get-StaleDesktopShells`：只把同一 Desktop exe 路径、命令行不含 `--type=` / `--user-data-dir=`、不是 `dsh-desktop-host` 宿主行或其父进程、且不是本次脚本自身的 Electron 主进程视为残留壳；缺少创建时间的不碰。
 - 新增 `Stop-StaleDesktopShells`：fresh snapshot 核对 pid / 路径 / 创建时间，权限检查通过后 `taskkill /T /F`，失败 fail-closed 返回 `stop-failed` rc=6；`-DryRun` 只报告。
-- 在冷启动停止阶段和 `-Start` 冷启动路径（仅无运行中宿主实例时）调用；步骤名 `stale-gui`。同时 `Get-DesktopPaths` 支持 0.3.0-rc.4 解包后的 `resources\app\lib\main.js` → `resources\dsh-runtime` 布局。
+- 在冷启动停止阶段和 `-Start` 冷启动路径（仅无运行中宿主实例时）调用；步骤名 `stale-gui`。该路径仅在 `HostKind=desktop` 启用，npm 安装的 web 形态继续走原有端口发现/停机路径。同时 `Get-DesktopPaths` 支持 0.3.0-rc.4 解包后的 `resources\app\lib\main.js` → `resources\dsh-runtime` 布局。
 - 新增 `test/probe-stale-shell.ps1` 与 parity 行 D-22；README / README.zh 补故障排查说明。
 
 ## 0.6.13 — 识别 heap 补丁后的桌面运行时目录

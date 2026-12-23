@@ -664,6 +664,14 @@ PROBES['D-22'] = [
             assert.ok(/if \(\$script:HostKind -eq 'desktop' -and -not \$script:TargetPid\)/.test(text), '-Start must only clean a non-serving stale shell');
         },
     },
+    {
+        note: 'stale-shell cleanup is desktop-only; npm web profiles keep the port-based path',
+        fn: (ctx) => {
+            const text = ctx.text(ENGINE);
+            assert.ok(/if \(\$script:HostKind -eq 'desktop' -and -not \$script:TargetPid\) \{\s*\$staleRes = Stop-StaleDesktopShells -ExePath \$launchPlan\.file/.test(text), '-Start must guard stale cleanup with HostKind desktop');
+            assert.ok(/if \(\$script:HostKind -eq 'desktop'\) \{\s*\$staleRes = Stop-StaleDesktopShells -ExePath \$launchPlan\.file/.test(text), 'cold restart must guard stale cleanup with HostKind desktop');
+        },
+    },
 ];
 
 // ------------------------------------------------------------------ §2 main flow
