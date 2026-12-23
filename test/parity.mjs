@@ -632,6 +632,40 @@ PROBES['D-21'] = [
     },
 ];
 
+PROBES['D-22'] = [
+    {
+        note: 'stale shell discovery only treats bare Electron mains of the same Desktop exe as stale',
+        fn: (ctx) => {
+            const body = ctx.functionBody(ENGINE, 'Get-StaleDesktopShells');
+            assert.ok(/dsh-desktop-host/.test(body), 'host child rows and their parent must be excluded');
+            assert.ok(/--type=/.test(body), 'Chromium children must be excluded');
+            assert.ok(/--user-data-dir=/.test(body), 'isolated gui-smoke/deep-verify userData instances must be excluded');
+            assert.ok(/GetFullPath/.test(body), 'executable path must be compared canonically');
+            assert.ok(/CreationDate/.test(body), 'a candidate without a creation time must not be treated as stale');
+        },
+    },
+    {
+        note: 'stale shell stop re-verifies identity and fails closed before taskkill',
+        fn: (ctx) => {
+            const body = ctx.functionBody(ENGINE, 'Stop-StaleDesktopShells');
+            assert.ok(/Get-StaleDesktopShells -ExePath \$ExePath -Refresh/.test(body), 'fresh snapshot must be re-read before killing');
+            assert.ok(/Test-StopPermission/.test(body), 'permission boundary must be checked before taskkill');
+            assert.ok(/taskkill/.test(body), 'stale shell tree is killed with taskkill /T /F');
+            assert.ok(/fresh snapshot/.test(body), 'identity mismatch must be reported and skipped/failed');
+        },
+    },
+    {
+        note: 'cold start and -Start clean stale shells before launch',
+        fn: (ctx) => {
+            const text = ctx.text(ENGINE);
+            const stopAt = text.indexOf('Stop-StaleDesktopShells -ExePath $launchPlan.file');
+            const launchAt = text.indexOf('$proc = Start-DshInstance');
+            assert.ok(stopAt > 0 && launchAt > stopAt, 'stale shell cleanup must run before the launch step');
+            assert.ok(/if \(\$script:HostKind -eq 'desktop' -and -not \$script:TargetPid\)/.test(text), '-Start must only clean a non-serving stale shell');
+        },
+    },
+];
+
 // ------------------------------------------------------------------ §2 main flow
 PROBES['F-01'] = [{
     note: 'action dispatch order is the semantics: short paths return before anything touches an instance',
@@ -755,7 +789,7 @@ PROBES['X-16'] = [eng(/Write-Terminal 'config-invalid' 3; exit 3/)];
 PROBES['X-17'] = [eng(/Write-Terminal 'verify-only-failed' 4/)];
 PROBES['X-18'] = [eng(/Write-Terminal 'verify-failed' 4/)];
 PROBES['X-19'] = [eng(/Write-Terminal 'gate-blocked' 5/g, { count: 2 })];
-PROBES['X-20'] = [eng(/Write-Terminal 'stop-failed' 6/g, { count: 3 })];
+PROBES['X-20'] = [eng(/Write-Terminal 'stop-failed' 6/g, { count: 5 })];
 PROBES['X-21'] = [eng(/Write-Terminal 'port-busy' 7/g, { count: 2 })];
 PROBES['X-22'] = [
     eng(/Write-Terminal \('ready-failed:' \+ \$ready\.reason\) 8/),

@@ -1,5 +1,16 @@
 # 变更记录
 
+## 0.6.14 — 冷启动前回收占用 userData 的残留 Electron 壳
+
+2026-12-24。修的是 `dsh-restart-win` 0.6.13 在冷启动/桌面重启时的一个真实失败形状：旧 Electron 主进程已经没有窗口、renderer 和 `dsh-desktop-host` 子进程，但还占着 `%APPDATA%\@deepseek-ai\dsh-desktop` 的单实例/缓存锁。引擎的桌面实例发现只认带宿主子进程的实例，于是把它当成冷启动，拉起的新主进程随后因 `Unable to move the cache: 拒绝访问 (0x5)` 立刻退出，最终 `ready-failed:exited` rc=8。
+
+### 修法
+
+- 新增 `Get-StaleDesktopShells`：只把同一 Desktop exe 路径、命令行不含 `--type=` / `--user-data-dir=`、不是 `dsh-desktop-host` 宿主行或其父进程、且不是本次脚本自身的 Electron 主进程视为残留壳；缺少创建时间的不碰。
+- 新增 `Stop-StaleDesktopShells`：fresh snapshot 核对 pid / 路径 / 创建时间，权限检查通过后 `taskkill /T /F`，失败 fail-closed 返回 `stop-failed` rc=6；`-DryRun` 只报告。
+- 在冷启动停止阶段和 `-Start` 冷启动路径（仅无运行中宿主实例时）调用；步骤名 `stale-gui`。同时 `Get-DesktopPaths` 支持 0.3.0-rc.4 解包后的 `resources\app\lib\main.js` → `resources\dsh-runtime` 布局。
+- 新增 `test/probe-stale-shell.ps1` 与 parity 行 D-22；README / README.zh 补故障排查说明。
+
 ## 0.6.13 — 识别 heap 补丁后的桌面运行时目录
 
 2026-12-20。桌面 host 堆上限补丁（把 host 从 Electron Node 模式换成随包官方 `node.exe`，运行时解到 `resources\dsh-runtime`）会保留 `resources\app.asar`，但宿主命令行不再包含 `app.asar\dsh`。`Get-DesktopPaths` 现在读取 asar 里 `/lib/main.js`，确认其指向 `join(process.resourcesPath, "dsh-runtime")` 且入口存在时，把 `resources\dsh-runtime` 作为 `runtimeDir`/`entry`；`-Status`、`-Stop`、重启与实例身份复核继续能发现官方 Node 宿主，老的 asar / unpacked 布局不受影响。

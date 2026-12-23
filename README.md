@@ -204,6 +204,13 @@ userData and requires `Wait-DesktopHostReady` to fail with `reason=main-crashed`
 is the production function, the process is real and the userData is isolated. Under `-Preflight` a
 watchdog that does not react aborts the run before the stop; on an ordinary restart it only warns.
 
+When no Desktop host is detected (cold start) but a leftover Electron **main** process of the same
+Desktop executable is still alive without a `dsh-desktop-host` child, it can still hold the userData
+single-instance/cache lock. The engine finds it by exact executable path, ignores Chromium `--type=`
+children and isolated `--user-data-dir=` probes, re-checks its creation time, and stops its tree
+before launch (step `stale-gui`). Without this, launch can fail with `Unable to move the cache:
+拒绝访问 (0x5)` followed by `ready-failed:exited` (rc=8). `-DryRun` only reports it.
+
 
 ### 4.7 The sidebar panel
 
@@ -651,6 +658,8 @@ Look at three places first: the tool's `error` (or the CLI's stderr), the last l
 
 **DSH Desktop 0.3.0-rc.2: the launch immediately exits 0 with no logs.** The 0.3 desktop host (`dsh-desktop-host`) requires the parent IPC `desktop-auth` handshake; a bare Node-mode launch exits cleanly without starting a host. Deep verification handles this through `lib/desktop-verify.mjs`; do not substitute a manual launch of the host entry.
 
+**Cold start/restart fails with `Unable to move the cache: 拒绝访问 (0x5)`, then `ready-failed:exited` (rc=8).** A leftover DSH Desktop Electron main process has no window/renderer/host child, but still holds the userData cache and single-instance lock; 0.6.13 only recognized instances with a `dsh-desktop-host` child, skipped the stop, and collided on the lock. Since 0.6.14 the engine detects a leftover main process of the same Desktop executable before launch (step `stale-gui`), verifies its identity, and stops its tree; `-DryRun` only reports it, and an insufficient-rights failure exits fail-closed with rc=6.
+
 | Symptom / exit code | Cause | Action |
 |---|---|---|
 | 2 `locked` | A restart is already running (mutex `Local\dsh-restart-p<port>`) | Wait for it; make sure no engine process is stuck |
@@ -734,6 +743,7 @@ test/probe-hostport.ps1   real-socket check of -Status' port selection (extracts
 test/probe-desktop-watchdog.ps1 crash-record attribution / userData discovery probe (fake APPDATA)
 test/probe-budget.ps1     budget text vs formula consistency (five modes)
 test/probe-clean-env.ps1  GUI launch environment: ELECTRON_RUN_AS_NODE must be deleted, not blanked
+test/probe-stale-shell.ps1 stale Electron shell filtering (fake process table, no real process killed)
 docs/parity-matrix.md     capability matrix (source position, target, verification per row)
 docs/migration.md         switching from the old engine and rolling back
 ```

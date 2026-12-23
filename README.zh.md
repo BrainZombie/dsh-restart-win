@@ -202,6 +202,8 @@ Electron **主进程**（只验隔离宿主入口，证明不了壳自己的启�
 是崩溃**记录**而不是真崩溃 —— 但读它的是生产函数、进程是真的、userData 是隔离的。`-Preflight`
 下看门狗没反应会在停机前中止；普通重启只记 warn。
 
+冷启动时没有识别到 `dsh-desktop-host` 宿主，但同一 Desktop exe 的 Electron **主进程**仍活着（通常没有窗口/renderer/宿主），它仍占着 userData 单实例/缓存锁，新实例会以 `ready-failed:exited` rc=8 退出。引擎会在拉起前按精确 exe 路径识别它，排除 Chromium `--type=` 子进程与 `--user-data-dir=` 隔离实例，复核创建时间后回收进程树（`stale-gui` 步骤）；失败 fail-closed 返回 rc=6。`-DryRun` 只报告不回收。
+
 
 ### 4.7 右栏面板
 
@@ -739,6 +741,8 @@ CLI 直接跑（`dsh-restart-win -Start`）时每一行阶段输出都会实时�
 
 **App 完全打不开，宿主崩溃日志里基础包全是 `ERR_MODULE_NOT_FOUND`。** 桌面宿主从 `<DSH_HOME>\profiles\node_modules` 解析 `@deepseek-ai/*`（那是已安装 `app.asar` 或解包 `resources\app\dsh` 的投影），profile 里跑一次 `pnpm install` 可能把它清掉，或留下新旧混用的文件。执行 `dsh-restart-win -RepairSharedScope`：按 `dsh/desktop-runtime.json` 的 sha256 清单重建投影，比对文件内容（不只看大小），原子写入，陈旧/多余文件移入隔离备份而不是直接删除，清单/源缺失或出错 fail-closed；`-DryRun` 不写盘。引擎在拉起 App 前也会自动修一次。全新空白 profile 也会复现，所以这不是 profile 损坏。
 
+**冷启动/重启时报 `Unable to move the cache: 拒绝访问 (0x5)`，随后 `ready-failed:exited`（rc=8）。** 旧 DSH Desktop Electron 主进程已经没有窗口/renderer/宿主，但仍占着 userData 缓存与单实例锁；0.6.13 只按 `dsh-desktop-host` 子进程识别实例，于是跳过停机并撞锁。0.6.14 起会在拉起前识别同一 Desktop exe 的残留主进程（步骤 `stale-gui`），复核身份后回收；`-DryRun` 只报告不回收，权限不足时 fail-closed 退出 rc=6。
+
 **DSH Desktop 0.3.0-rc.2：拉起后立即以退出码 0 退出、没有任何日志。** 0.3 的桌面宿主（`dsh-desktop-host`）需要父进程通过 IPC 完成 `desktop-auth` 握手；裸 Node 模式拉起会正常退出、不起宿主。深度验证已通过 `lib/desktop-verify.mjs` 处理；不要改用手工直接启动宿主入口。
 
 | 现象 / 退出码 | 原因 | 处理 |
@@ -823,6 +827,7 @@ test/probe-hostport.ps1   真 socket 验证 -Status 的选面（从引擎里抽�
 test/probe-desktop-watchdog.ps1 崩溃记录归属 / userData 发现探针（fake APPDATA）
 test/probe-budget.ps1     预算文本与公式一致性探针（五种模式）
 test/probe-clean-env.ps1  GUI 拉起环境：ELECTRON_RUN_AS_NODE 必须删除、不能置空
+test/probe-stale-shell.ps1 残留 Electron 壳筛选探针（假进程表，不杀真实进程）
 docs/parity-matrix.md     功能对照表（每行有旧实现位置、目标位置、验证方式）
 docs/migration.md         从旧引擎切换与回退
 ```

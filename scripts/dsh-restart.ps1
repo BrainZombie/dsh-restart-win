@@ -4315,6 +4315,8 @@ function Get-DesktopPaths([string]$MainPath) {
   #                （app.asar 仍在，只是 /lib/main.js 的 Launcher 指向独立目录）
   #   unpacked   ：resources\app\dsh 是真实目录（bridge/补丁工具会把 asar 解开，
   #                2026-11-18 本机实测：app.asar 被改名为 app.asar.before-bridge，宿主从 resources\app\dsh 启动）
+  #   unpacked+split：解包后的 resources\app\lib\main.js 仍指向 resources\dsh-runtime（DSH 0.3.0-rc.4
+  #                官方包解包后即为此形态；宿主命令行里出现的是 dsh-runtime，不是 resources\app\dsh）
   $appRoot  = Split-Path -Path $MainPath -Parent
   $asar     = Join-Path $appRoot 'resources\app.asar'
   $unpacked = Join-Path $appRoot 'resources\app\dsh'
@@ -4328,7 +4330,14 @@ function Get-DesktopPaths([string]$MainPath) {
       $runtimeDir = Join-Path $appRoot 'resources\app.asar\dsh'
     }
   } elseif (Test-Path -LiteralPath $unpacked -PathType Container) {
-    $runtimeDir = $unpacked
+    $unpackedMain = Join-Path $appRoot 'resources\app\lib\main.js'
+    $unpackedUsesSplit = $false
+    if ((Test-Path -LiteralPath $splitEntry -PathType Leaf) -and (Test-Path -LiteralPath $unpackedMain -PathType Leaf)) {
+      try {
+        $unpackedUsesSplit = ([System.IO.File]::ReadAllText($unpackedMain)).Contains('join(process.resourcesPath, "dsh-runtime")')
+      } catch { $unpackedUsesSplit = $false }
+    }
+    if ($unpackedUsesSplit) { $runtimeDir = $splitRuntime } else { $runtimeDir = $unpacked }
   } else {
     $runtimeDir = Join-Path $appRoot 'resources\app.asar\dsh'
   }
@@ -4695,6 +4704,160 @@ function Get-DesktopInstances {
   }
   Add-Phase 'instances'
   return @($list.ToArray())
+}
+
+function Get-StaleDesktopShells {
+  <#
+    找「同一 Desktop 安装/可执行文件、没有宿主子进程、却仍占着 userData 单实例/缓存锁」的
+    Electron 残留壳。2026-12-24 真机复现：旧主进程已没有窗口/renderer/宿主，但 Electron 主进程
+    还在，新实例拉起时报 `Unable to move the cache: 拒绝访问 (0x5)` 并在就绪前退出
+    （`ready-failed:exited` rc=8）。
+
+    身份判据（宁漏不误杀）：
+      · ExecutablePath 与目标 Desktop exe 完全一致（忽略大小写）；
+      · 命令行不含 `--type=`（Chromium 子进程都会有）和 `--user-data-dir=`（gui-smoke/deep-verify
+        的隔离实例，不碰生产 userData）；
+      · 不是任何 dsh-desktop-host 宿主行的父进程（活实例的宿主可能暂时还没绑端口，不能当残留）；
+      · 不是本次脚本进程自身，也不是另一个候选主进程的子进程。
+    只返回数组；CIM 不可用或无候选时返回空数组。
+  #>
+  param([string]$ExePath, [switch]$Refresh)
+  $out = New-Object System.Collections.ArrayList
+  if (-not $ExePath) { return @() }
+  $targetExe = ''
+  try { $targetExe = [System.IO.Path]::GetFullPath($ExePath) } catch { $targetExe = '' }
+  if (-not $targetExe) { return @() }
+  $rows = @(Find-DesktopHostRows -Refresh:$Refresh)
+  if ($rows.Count -eq 0) { return @() }
+
+  # 任何带 dsh-desktop-host 入口的子进程都说明它的父主进程仍是有宿主的实例（即使端口尚未就绪）。
+  $hostParents = @{}
+  foreach ($r in $rows) {
+    if (-not $r) { continue }
+    $cmd = [string](Get-JsonField $r 'CommandLine')
+    if (-not $cmd) { continue }
+    if ($cmd -match '--type=') { continue }
+    if ($cmd -notmatch 'dsh-desktop-host[\\/]lib[\\/]index\.js') { continue }
+    $pp = 0
+    try { $pp = [int](Get-JsonField $r 'ParentProcessId') } catch { $pp = 0 }
+    if ($pp -gt 0) { $hostParents[$pp] = $true }
+  }
+
+  $candidates = New-Object System.Collections.ArrayList
+  $candidatePids = @{}
+  foreach ($p in $rows) {
+    if (-not $p) { continue }
+    $procId = 0
+    try { $procId = [int](Get-JsonField $p 'ProcessId') } catch { $procId = 0 }
+    if ($procId -le 0 -or $procId -eq $PID) { continue }
+    if ($hostParents.ContainsKey($procId)) { continue }
+    $exe = [string](Get-JsonField $p 'ExecutablePath')
+    if (-not $exe) { continue }
+    $exeFull = ''
+    try { $exeFull = [System.IO.Path]::GetFullPath($exe) } catch { $exeFull = '' }
+    if (-not $exeFull -or ($exeFull -ine $targetExe)) { continue }
+    $cmd = [string](Get-JsonField $p 'CommandLine')
+    if (-not $cmd) { continue }
+    if ($cmd -match '--type=') { continue }
+    if ($cmd -match '--user-data-dir=') { continue }
+    # 宿主子进程本身也用同一个 Electron exe（Node 模式 + dsh-desktop-host 入口），不能当残留壳。
+    if ($cmd -match 'dsh-desktop-host[\\/]lib[\\/]index\.js') { continue }
+    $born = $null
+    try {
+      $cd = Get-JsonField $p 'CreationDate'
+      if ($cd) {
+        $born = if ($cd -is [datetime]) { $cd } else { [System.Management.ManagementDateTimeConverter]::ToDateTime([string]$cd) }
+      }
+    } catch { $born = $null }
+    if ($null -eq $born) { continue }
+    $pp = 0
+    try { $pp = [int](Get-JsonField $p 'ParentProcessId') } catch { $pp = 0 }
+    $obj = [pscustomobject]@{
+      pid         = $procId
+      name        = [string](Get-JsonField $p 'Name')
+      exe         = $exeFull
+      commandLine = $cmd
+      start       = $born.ToString('o')
+      parentPid   = $pp
+    }
+    [void]$candidates.Add($obj)
+    $candidatePids[$procId] = $true
+  }
+
+  foreach ($c in $candidates) {
+    if ($c.parentPid -gt 0 -and $candidatePids.ContainsKey([int]$c.parentPid)) { continue }
+    [void]$out.Add($c)
+  }
+  return @($out.ToArray())
+}
+
+function Stop-StaleDesktopShells {
+  <#
+    回收同一 Desktop 可执行文件的残留 Electron 壳（见 Get-StaleDesktopShells）。
+    fresh snapshot + 创建时间复核后才 taskkill /T /F；失败 fail-closed，绝不拉起第二个实例
+    去撞同一个 userData 锁。返回 @{ ok; killed; skipped; found }。
+  #>
+  param([string]$ExePath, [int]$WaitSeconds = 3, [switch]$DryRunOnly)
+  $killed = New-Object System.Collections.ArrayList
+  $skipped = New-Object System.Collections.ArrayList
+  $stale = @(Get-StaleDesktopShells -ExePath $ExePath -Refresh)
+  if ($stale.Count -eq 0) {
+    return [pscustomobject]@{ ok = $true; killed = @(); skipped = @(); found = 0 }
+  }
+  if ($DryRunOnly) {
+    foreach ($s in $stale) {
+      Add-Step 'stale-gui' ("发现残留 DSH Desktop 主进程 pid=$($s.pid)（无宿主子进程，占用 userData；start=$($s.start)）→ -DryRun 下不回收") 'warn'
+      [void]$skipped.Add([int]$s.pid)
+    }
+    return [pscustomobject]@{ ok = $true; killed = @(); skipped = @($skipped.ToArray()); found = $stale.Count }
+  }
+  $allOk = $true
+  foreach ($s in $stale) {
+    $freshList = @(Get-StaleDesktopShells -ExePath $ExePath -Refresh)
+    $fresh = $null
+    foreach ($f in $freshList) { if ([int]$f.pid -eq [int]$s.pid) { $fresh = $f; break } }
+    if ($null -eq $fresh) {
+      Add-Step 'stale-gui' ("残留壳 pid=$($s.pid) 已不存在（fresh snapshot）") 'skip'
+      continue
+    }
+    $sameStart = $false
+    try { $sameStart = ([Math]::Abs(([datetime]$fresh.start - [datetime]$s.start).TotalSeconds) -le 2) } catch { $sameStart = $false }
+    if (-not $sameStart -or ([string]$fresh.exe -ine [string]$s.exe)) {
+      Add-Step 'stale-gui' ("残留壳 pid=$($s.pid) 身份已变化（fresh snapshot 不匹配）→ 拒绝回收（fail-closed）") 'fail'
+      $allOk = $false
+      [void]$skipped.Add([int]$s.pid)
+      continue
+    }
+    $perm = Test-StopPermission ([int]$s.pid)
+    if (-not $perm.ok) {
+      Add-Step 'stale-gui' ("残留壳 pid=$($s.pid) 无法终止（$($perm.reason)）→ 拒绝拉起；请在管理员窗口重跑或先手动清理该进程") 'fail'
+      $allOk = $false
+      [void]$skipped.Add([int]$s.pid)
+      continue
+    }
+    if (-not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) {
+      Add-Step 'stale-gui' ("残留壳 pid=$($s.pid) 已退出（taskkill 前）") 'skip'
+      continue
+    }
+    Add-Step 'stale-gui' ("发现残留 DSH Desktop 主进程 pid=$($s.pid)（无宿主子进程，占用 userData 锁；start=$($s.start) exe=$($s.exe)）→ taskkill /T /F") 'ok'
+    $o = & (Get-SystemTool 'taskkill') /PID ([int]$s.pid) /T /F 2>&1
+    $rc = $LASTEXITCODE
+    $deadline = (Get-Date).AddSeconds([Math]::Max($WaitSeconds, 15))
+    while ((Get-Date) -lt $deadline) {
+      if (-not (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue)) { break }
+      Start-Sleep -Milliseconds 400
+    }
+    if (Get-Process -Id ([int]$s.pid) -ErrorAction SilentlyContinue) {
+      Add-Step 'stale-gui' ("残留壳 pid=$($s.pid) 未退出（taskkill rc=$rc：$(Format-KillOutput $o)）→ 拒绝拉起") 'fail'
+      $allOk = $false
+      [void]$skipped.Add([int]$s.pid)
+      continue
+    }
+    Add-Step 'stale-gui' ("已回收残留 DSH Desktop 主进程 pid=$($s.pid)（taskkill rc=$rc；userData 锁已释放）") 'ok'
+    [void]$killed.Add([int]$s.pid)
+  }
+  if ($killed.Count -gt 0) { Start-Sleep -Milliseconds 300 }
+  return [pscustomobject]@{ ok = $allOk; killed = @($killed.ToArray()); skipped = @($skipped.ToArray()); found = $stale.Count }
 }
 
 function Resolve-HostKind {
@@ -6446,7 +6609,17 @@ try {
     if ($envPlan.MachineFailed -or $envPlan.UserFailed) { $envNote = $envNote + '；注意：某层注册表读取失败，该层退化为继承值' }
     Add-Step 'env' $envNote 'ok'
     if ($script:HostKind -eq 'desktop') {
-      if (-not $Start) { Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:MainPid) /T /F（DSH Desktop 主进程整棵树）" 'ok' }
+      if (-not $Start) {
+        if ($script:MainPid) {
+          Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:MainPid) /T /F（DSH Desktop 主进程整棵树）" 'ok'
+        } else {
+          $staleDry = @()
+          try { $staleDry = @(Get-StaleDesktopShells -ExePath $launch.file -Refresh) } catch { $staleDry = @() }
+          if ($staleDry.Count -gt 0) {
+            Add-Step 'dry-run' ("将回收占用 userData 的残留 DSH Desktop 主进程: pid=" + (($staleDry | ForEach-Object { [string]$_.pid }) -join ',') + "（无宿主子进程）") 'ok'
+          }
+        }
+      }
       Add-Step 'dry-run' "将执行的拉起: $($launch.file)（DSH Desktop 主进程），随后用 netstat 反查新的随机端口" 'ok'
     } else {
       if (-not $Start) { Add-Step 'dry-run' "将执行的停机: taskkill /PID $($script:TargetPid) /T /F（先温和 /T 再强杀）" 'ok' }
@@ -6496,6 +6669,10 @@ try {
   # ---- 7. 停机
   if ($Start) {
     Add-Step 'stop' '-Start 仅拉起：不执行停机（start-only never stops）' 'skip'
+    if ($script:HostKind -eq 'desktop' -and -not $script:TargetPid) {
+      $staleRes = Stop-StaleDesktopShells -ExePath $launchPlan.file -WaitSeconds $GraceSec
+      if (-not $staleRes.ok) { Write-Terminal 'stop-failed' 6; exit 6 }
+    }
   } else {
     if ($script:TargetPid) {
       if (-not (Test-HostAlive $script:TargetPid $Port)) {
@@ -6506,7 +6683,19 @@ try {
         $stopped = Stop-DshInstance $script:TargetPid $GraceSec $stopMain
         if (-not $stopped) { Write-Terminal 'stop-failed' 6; exit 6 }
       }
-    } else { Add-Step 'stop' '无目标实例，跳过停机（冷启动）' 'skip' }
+    } else {
+      $staleKilledN = 0
+      if ($script:HostKind -eq 'desktop') {
+        $staleRes = Stop-StaleDesktopShells -ExePath $launchPlan.file -WaitSeconds $GraceSec
+        if (-not $staleRes.ok) { Write-Terminal 'stop-failed' 6; exit 6 }
+        $staleKilledN = @($staleRes.killed).Count
+      }
+      if ($staleKilledN -gt 0) {
+        Add-Step 'stop' "无宿主目标实例；已回收 $staleKilledN 个残留 Electron 壳，继续冷启动" 'skip'
+      } else {
+        Add-Step 'stop' '无目标实例，跳过停机（冷启动）' 'skip'
+      }
+    }
     # 【P3 抢救的触发依据】记下「确实停过旧实例」：此后任何**意外异常**（catch）都必须先尝试
     # 把宿主拉回来，绝不能就这么退出、把机器留在「DSH 已停」状态（用户能直接感知到的最坏结果）。
     if ($script:TargetPid) { $script:StoppedPid = $script:TargetPid }
