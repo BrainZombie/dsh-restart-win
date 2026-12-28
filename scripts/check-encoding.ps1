@@ -98,6 +98,7 @@ if ($Path -and @($Path).Count -gt 0) {
     $targets.Add((Join-Path $scriptDir 'dsh-restart.ps1'))
     $targets.Add((Join-Path $scriptDir 'audit-profile.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'install.ps1'))
+    $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'lib\wmi-handoff.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-hostport.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-desktop-watchdog.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-budget.ps1'))

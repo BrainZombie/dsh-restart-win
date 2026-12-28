@@ -35,7 +35,18 @@ import {
     normalizeSessionId,
     resolveInvocation,
 } from '../lib/config.js';
-import { parseLaunchRequest, settleNotice, waitForEngineRecord, writeHandoff, writeNoticeFile } from '../lib/delayed-spawn.mjs';
+import {
+    buildHandoffCommandLine,
+    launch,
+    parseLaunchRequest,
+    parseWmiSpawnOutput,
+    settleNotice,
+    spawnWmiHandoff,
+    waitForEngineRecord,
+    writeHandoff,
+    writeNoticeFile,
+    wmiHandoffScriptPath,
+} from '../lib/delayed-spawn.mjs';
 import { loadHostModule, hostModuleCandidates } from '../lib/host.js';
 import { ROUTE, createApi, isSameOrigin } from '../lib/api.js';
 import {
@@ -468,6 +479,101 @@ test('detached: the handoff script fails silently instead of showing a dialog', 
         text.includes('"C:\\path with space\\engine.ps1"'),
         `arguments with spaces stay quoted; got: ${text.split('\r\n')[2] ?? ''}`,
     );
+});
+
+test('detached: WMI handoff preserves the caller token, cwd and env', async () => {
+    const helper = wmiHandoffScriptPath();
+    assert.ok(isFile(helper), 'lib/wmi-handoff.ps1 must exist');
+    const helperText = readFileSync(helper, 'utf8');
+    assert.match(helperText, /Invoke-CimMethod/);
+    assert.match(helperText, /Win32_Process/);
+    assert.match(helperText, /ProcessStartupInformation/);
+    assert.match(helperText, /EnvironmentVariables/);
+    assert.ok(
+        !/WScript\.Shell|sh\.Run|Start-Process/i.test(helperText),
+        'the helper must create the process through WMI, not through the shell/VBS',
+    );
+
+    const dir = tempDir('wmi contract');
+    const request = {
+        runId: '20261228-000000-abcdef',
+        runDir: dir,
+        execPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+        args: ['-File', 'C:\\path with space\\engine.ps1', '-Json'],
+        cwd: 'C:\\work dir',
+        engineEnv: { DSH_RESTART_INJECT_HOST_ENV: '0' },
+        notice: null,
+    };
+    const launchFile = join(dir, `${request.runId}.launch.json`);
+    const commandLine = buildHandoffCommandLine(request, launchFile);
+    assert.ok(commandLine.includes('"C:\\path with space\\engine.ps1"'), 'arguments with spaces stay quoted');
+    assert.ok(commandLine.includes(`-LaunchRecord "${launchFile}"`), 'the launch record is appended as one quoted argument');
+
+    assert.deepEqual(
+        parseWmiSpawnOutput('banner\n{"returnValue":0,"processId":4321}\n'),
+        { ok: true, processId: 4321, error: null },
+    );
+    assert.equal(parseWmiSpawnOutput('{"returnValue":3,"processId":0,"error":"denied"}').ok, false);
+    assert.equal(parseWmiSpawnOutput('nothing usable').ok, false);
+
+    let seen = null;
+    const fakeExecFile = (file, args, options, callback) => {
+        seen = { file, args, options };
+        callback(null, '{"returnValue":0,"processId":777}\n', '');
+    };
+    const result = await spawnWmiHandoff(request, commandLine, { execFile: fakeExecFile });
+    assert.deepEqual(result, { ok: true, processId: 777, error: null });
+    assert.equal(seen.file, request.execPath);
+    assert.equal(seen.args[seen.args.indexOf('-File') + 1], helper);
+    assert.equal(seen.options.windowsHide, true);
+    assert.equal(seen.options.env.DSH_RESTART_WMI_COMMAND, commandLine);
+    assert.equal(seen.options.env.DSH_RESTART_WMI_CWD, request.cwd);
+    assert.equal(
+        seen.options.env.DSH_RESTART_WMI_ENV,
+        JSON.stringify(['DSH_RESTART_INJECT_HOST_ENV=0']),
+    );
+});
+
+test('detached: launch prefers WMI and does not fall back to explorer/VBS', async () => {
+    const dir = tempDir('wmi-primary');
+    const runId = '20261228-000001-abcdef';
+    const request = parseLaunchRequest({
+        delayMs: 0,
+        runId,
+        runDir: dir,
+        execPath: 'C:\\Program Files\\PowerShell\\7\\pwsh.exe',
+        args: ['-File', 'C:\\engine.ps1'],
+        cwd: '',
+        notice: null,
+        engineEnv: null,
+    });
+    const previous = process.env.DSH_RESTART_HANDOFF;
+    delete process.env.DSH_RESTART_HANDOFF;
+    try {
+        let wmiCalls = 0;
+        const outcome = await launch(request, {
+            platform: 'win32',
+            spawnWmiHandoff: async () => {
+                wmiCalls += 1;
+                return { ok: true, processId: 4321, error: null };
+            },
+            waitForEngineRecord: async (file) => {
+                const record = JSON.parse(readFileSync(file, 'utf8'));
+                assert.equal(record.phase, 'handoff');
+                assert.equal(record.method, 'wmi');
+                assert.equal(record.enginePid, 4321);
+                return true;
+            },
+        });
+        assert.equal(wmiCalls, 1, 'WMI must be tried first');
+        assert.equal(outcome.method, 'wmi');
+        assert.equal(outcome.enginePid, 4321);
+        assert.equal(outcome.error, null);
+        assert.equal(isFile(join(dir, `${runId}.handoff.vbs`)), false, 'no explorer/VBS fallback should be written');
+    } finally {
+        if (previous === undefined) delete process.env.DSH_RESTART_HANDOFF;
+        else process.env.DSH_RESTART_HANDOFF = previous;
+    }
 });
 
 test('detached: the supervisor waits for the engine launch record after a handoff', async () => {

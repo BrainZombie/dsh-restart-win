@@ -1,5 +1,15 @@
 # 变更记录
 
+## 0.6.16 — 提权桌面宿主下 WMI 脱离，保持引擎令牌
+
+2026-12-28。修的是 0.6.15 在提权 DSH Desktop 宿主下的真实失败：面板/工具触发的 `stop`/`restart` 由 supervisor 通过 `explorer.exe <vbs>` 脱离进程树，WScript 以 explorer 的 Medium 令牌启动引擎。高完整性桌面宿主的命令行因此读不到（`Get-DesktopHostProcesses` 返回 0），`-Stop` 误报「端口 3080 无监听者」并以 rc=0 返回，实际未停机，`restart` 也无法继续。
+
+### 修法
+
+- 新增 `lib/wmi-handoff.ps1`：用 `Win32_Process.Create` 创建引擎（父进程 WmiPrvSE），继承调用者令牌与完整性级别并脱离宿主进程树/job object；通过 `Win32_ProcessStartup` 传递 cwd 与 `engineEnv`，环境与命令行只经环境变量传入，不经过第二层 shell 解析。
+- `lib/delayed-spawn.mjs` 优先走 WMI handoff；WMI 不可用时保留 explorer/VBS 回退。WMI 已创建进程但未在窗口内看到 launch record 时不再二次拉起 explorer/VBS，由 `readRunState` 继续按 pid 与结果文件跟踪。
+- 新增 selftest（WMI helper 契约、环境/工作目录传递、WMI 优先于 VBS）与 integration（真实 WMI 拉起引擎并回读 cwd/env）；`scripts/check-encoding.ps1` 纳入 `lib/wmi-handoff.ps1`。
+
 ## 0.6.15 — DSH 0.4.0-rc.1：workspace v3、同 pid JSON API 选面与 0.4 图标尺寸
 
 2026-12-28。DSH `0.4.0-rc.1` 下桌面/web 宿主同时出现三个兼容面：`workspace.json` 升到 v3（目录从 workspace 记录移到 `tables.environments[id].resources[0].path`）；同一宿主进程除了 web 面还会监听 JSON-only 插件 API（本机为 `dsh-agent-api` 的 `127.0.0.1:17900`）；侧栏图标回调传入 `{ size }` 而不是数字。

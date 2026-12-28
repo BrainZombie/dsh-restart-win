@@ -36,6 +36,7 @@ process.env.DSH_RESTART_HANDOFF = '0';
 
 import { ConfigError, DEFAULTS, normalizeConfig, resolveInvocation } from '../lib/config.js';
 import { loadHostModule } from '../lib/host.js';
+import { buildHandoffCommandLine, parseLaunchRequest, spawnWmiHandoff } from '../lib/delayed-spawn.mjs';
 import { engineScriptPath, launcherScriptPath, resolvePwsh } from '../lib/paths.js';
 import {
     buildScriptArgs,
@@ -585,6 +586,53 @@ test('schema: the host validator accepts the same values (when the host is insta
         assert.deepEqual(violations, [], `${tool}(${JSON.stringify(args)}): ${violations.join('; ')}`);
     }
 });
+
+// --------------------------------------------------------------------------
+// 5b. Windows WMI handoff: a real process outside the subtree keeps its token
+// --------------------------------------------------------------------------
+
+let pwshForWmi = null;
+if (PLATFORM === 'win32') {
+    try {
+        pwshForWmi = resolvePwsh({ pwshPath: '' }, { env: process.env, platform: PLATFORM });
+    } catch {
+        pwshForWmi = null;
+    }
+}
+testUnless(
+    PLATFORM === 'win32' && pwshForWmi !== null && existsSync(pwshForWmi.path),
+    'integration: WMI handoff starts a detached engine with cwd and env',
+    'windows + real PowerShell required',
+    async () => {
+        const dir = tempDir('wmi-handoff');
+        const script = join(dir, 'fake-engine.ps1');
+        writeFileSync(script, [
+            'param([string]$LaunchRecord)',
+            '$marker = Join-Path (Split-Path -Path $LaunchRecord -Parent) "wmi-marker.txt"',
+            'Set-Content -LiteralPath $marker -Value ("ok|" + $LaunchRecord + "|" + $env:DSH_RESTART_INJECT_HOST_ENV) -Encoding UTF8',
+            '',
+        ].join('\n'));
+        const runId = newRunId();
+        const request = parseLaunchRequest({
+            delayMs: 0,
+            runId,
+            runDir: dir,
+            execPath: pwshForWmi.path,
+            args: ['-NoLogo', '-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', script],
+            cwd: dir,
+            notice: null,
+            engineEnv: { DSH_RESTART_INJECT_HOST_ENV: '0' },
+        });
+        const launchFile = join(dir, `${runId}.launch.json`);
+        const result = await spawnWmiHandoff(request, buildHandoffCommandLine(request, launchFile));
+        assert.equal(result.ok, true, `WMI helper failed: ${result.error}`);
+        assert.ok(result.processId > 0, 'WMI Create must return the engine pid');
+        const marker = join(dir, 'wmi-marker.txt');
+        assert.ok(await waitFor(() => existsSync(marker), 20000), 'the WMI-created engine must run and write its marker');
+        const text = readFileSync(marker, 'utf8').replace(/^\uFEFF/, '').trim();
+        assert.equal(text, `ok|${launchFile}|0`);
+    },
+);
 
 // --------------------------------------------------------------------------
 // 6. opt-in: the real engine through the same code path
