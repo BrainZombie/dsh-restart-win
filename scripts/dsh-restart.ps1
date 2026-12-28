@@ -2727,11 +2727,13 @@ function Test-StoragePreflight {
     }
     if ($name -eq 'workspace.json') {
       $unit = $null
+      $unitVersion = 0
       if ($obj.PSObject.Properties['unit']) { $unit = $obj.unit }
       if (-not $unit) { & $addErr $name '缺少 unit' }
       else {
         if ([string]$unit.name -ne 'workspace') { & $addErr $name ("unit.name 应为 'workspace'，实际 '" + [string]$unit.name + "'") }
-        if ([int]$unit.version -ne 2) { & $addErr $name ('unit.version 应为 2，实际 ' + [string]$unit.version) }
+        if ($null -ne $unit.version) { try { $unitVersion = [int]$unit.version } catch { $unitVersion = 0 } }
+        if ($unitVersion -ne 2 -and $unitVersion -ne 3) { & $addErr $name ('unit.version 应为 2 或 3，实际 ' + [string]$unit.version) }
       }
       $g = $null
       if ($obj.PSObject.Properties['global']) { $g = $obj.global }
@@ -2764,7 +2766,8 @@ function Test-StoragePreflight {
           $rec = $prop.Value
           if ($order.Count -gt 0 -and ($order -notcontains $wid)) { & $addWarn $name ('记录 ' + $wid + ' 不在 workspaceIds 顺序里') }
           if ($null -eq $rec) { & $addErr $name ($wid + ' 记录为空'); continue }
-          foreach ($k in @('path', 'title')) {
+          $requiredKeys = if ($unitVersion -eq 3) { @('title') } else { @('path', 'title') }
+          foreach ($k in $requiredKeys) {
             $kp = $rec.PSObject.Properties[$k]
             if (-not $kp -or $kp.Value -isnot [string]) { & $addErr $name ($wid + '.' + $k + ' 应为 string') }
           }
@@ -2795,6 +2798,51 @@ function Test-StoragePreflight {
               if ($owners.ContainsKey($sv)) { & $addErr $name ('会话 ' + $sv + ' 同时挂在 ' + $owners[$sv] + ' 与 ' + $wid) }
               else { $owners[$sv] = $wid }
             }
+          }
+        }
+        if ($unitVersion -eq 3) {
+          $envRows = $null
+          if ($tables) { $ep = $tables.PSObject.Properties['environments']; if ($ep) { $envRows = $ep.Value } }
+          $envIds = @()
+          if ($null -eq $envRows) { & $addErr $name '缺少 tables.environments' }
+          else {
+            $envIds = @($envRows.PSObject.Properties | ForEach-Object { $_.Name })
+            foreach ($eprop in $envRows.PSObject.Properties) {
+              $eid = [string]$eprop.Name
+              $env = $eprop.Value
+              if ($null -eq $env) { & $addErr $name ('tables.environments.' + $eid + ' 记录为空'); continue }
+              $res = $env.PSObject.Properties['resources']
+              $okRes = $false
+              if ($res -and $res.Value -is [System.Array] -and @($res.Value).Count -gt 0) {
+                $okRes = $true
+                foreach ($rItem in @($res.Value)) {
+                  if (-not $rItem -or -not $rItem.PSObject.Properties['kind'] -or -not $rItem.PSObject.Properties['path'] -or [string]$rItem.kind -ne 'dir' -or $rItem.path -isnot [string]) { $okRes = $false; break }
+                }
+              }
+              if (-not $okRes) { & $addErr $name ('tables.environments.' + $eid + '.resources 应为至少一个 {kind:dir,path:string} 的目录资源数组') }
+              foreach ($ek in @('createdAt', 'updatedAt')) {
+                $ev = $null
+                $ekp = $env.PSObject.Properties[$ek]
+                if ($ekp) { $ev = $ekp.Value }
+                if ($ev -is [datetime]) { }
+                elseif ($ev -is [string]) {
+                  $eparsed = [datetime]::MinValue
+                  if (-not ([datetime]::TryParse([string]$ev, [ref]$eparsed)) -or [string]$ev -notmatch '^\d{4}-\d{2}-\d{2}T') {
+                    & $addErr $name ('tables.environments.' + $eid + '.' + $ek + ' 应为 ISO-8601 字符串')
+                  }
+                } else { & $addErr $name ('tables.environments.' + $eid + '.' + $ek + ' 应为 ISO-8601 字符串') }
+              }
+            }
+          }
+          $envOwners = @{}
+          foreach ($wid in $ids) {
+            $rec = $rows.PSObject.Properties[$wid].Value
+            if ($null -eq $rec) { continue }
+            $dp = $rec.PSObject.Properties['defaultEnvironmentId']
+            if (-not $dp -or $dp.Value -isnot [string] -or [string]$dp.Value -eq '') { & $addErr $name ($wid + '.defaultEnvironmentId 应为非空 string') }
+            elseif ($null -ne $envRows -and $envIds -notcontains [string]$dp.Value) { & $addErr $name ($wid + '.defaultEnvironmentId 引用了不存在的环境 ' + [string]$dp.Value) }
+            elseif ($envOwners.ContainsKey([string]$dp.Value)) { & $addErr $name ('环境 ' + [string]$dp.Value + ' 同时被 ' + $envOwners[[string]$dp.Value] + ' 与 ' + $wid + ' 引用') }
+            else { $envOwners[[string]$dp.Value] = $wid }
           }
         }
       }
@@ -4455,6 +4503,19 @@ function Get-HostFaceRank([int]$Status) {
   switch ($Status) { 401 { 0 } 200 { 1 } 303 { 2 } default { 99 } }
 }
 
+function Get-HostFaceScore([int]$Status, [string]$ContentType) {
+  # DSH 0.4: same-pid services can include JSON APIs
+  # (e.g. dsh-agent-api on 17900) next to the real DSH web face. Prefer text/html
+  # and penalize application/json heavily so a JSON endpoint can never outrank it
+  # merely by status code or lower port number.
+  $rank = Get-HostFaceRank $Status
+  $ct = if ($ContentType) { $ContentType.ToLowerInvariant() } else { '' }
+  if ($ct -like 'text/html*' -or $ct -like 'application/xhtml+xml*') { $ctRank = 0 }
+  elseif ($ct -like 'application/json*') { $ctRank = 100 }
+  else { $ctRank = 1 }
+  return ($rank * 10 + $ctRank)
+}
+
 function Resolve-HostPort {
   <#
     从某个 pid 的监听端口里挑出「这个宿主自己那根 HTTP 面」。返回 @{ port; status; order; probed; contentType }。
@@ -4482,7 +4543,7 @@ function Resolve-HostPort {
   $order = New-Object System.Collections.ArrayList
   $all = @($Ports | Where-Object { $_ -gt 0 })
   if ($all.Count -eq 0) { return [pscustomobject]@{ port = 0; status = 0; order = @(); probed = 0; contentType = '' } }
-  $best = $null; $bestRank = 99; $bestStatus = 0
+  $best = $null; $bestScore = [int]::MaxValue; $bestRank = 99; $bestStatus = 0
   $fallback = $null        # 非 JSON 的兜底面（优先）
   $fallbackJson = $null    # JSON 兜底面（最后才用）
   $probed = 0
@@ -4494,8 +4555,8 @@ function Resolve-HostPort {
       [void]$order.Add([pscustomobject]@{ port = $p; status = -1; ms = 0; stage = 'skipped'; known = 'aux'; ct = '' })
       continue
     }
-    if ($bestRank -eq 0 -and -not $ProbeAll) {
-      # 已经确定是宿主面了（401）。剩下的端口在 -ProbeAll 那一轮再补探，这一轮先记账。
+    if ($bestScore -le 1 -and -not $ProbeAll) {
+      # 已确定是非 JSON 的 401 宿主面；剩余端口留到 -ProbeAll 轮补探。若最佳面是 JSON，则继续探测以免漏掉 HTML。
       [void]$unprobed.Add([int]$p)
       continue
     }
@@ -4508,6 +4569,7 @@ function Resolve-HostPort {
     # 那个稳定回 404 的兜底端口就会胜出，-Status 于是报一个并不存在的「就绪」面。
     # 4173 那种浏览器调试端口也是 200，只能靠「已经选定了就别再换」+ 建议表避开，不能靠猜端口号。
     $rank = Get-HostFaceRank $s.status
+    $score = Get-HostFaceScore $s.status ([string]$s.contentType)
     # 只在「端口通了但给了状态码」时重问；连不上 / 连接超时不重问（那是在给一台死端口翻倍等待）
     if ($rank -eq 99 -and $s.stage -eq 'http' -and $s.status -gt 0) {
       # 端口是通的、只是「这一眼」还没挂上路由：等一下再问一次（宿主启动早期就是这个形状）
@@ -4517,10 +4579,11 @@ function Resolve-HostPort {
       [void]$order.Add([pscustomobject]@{ port = $p; status = $again.status; ms = $again.ms; stage = $again.stage; ct = [string]$again.contentType; retry = $true })
       $s = $again
       $rank = Get-HostFaceRank $s.status
+      $score = Get-HostFaceScore $s.status ([string]$s.contentType)
     }
     # 连上了、却一个字都没回：这一眼不能算终局（宿主忙时 401 面会先读超时），先记账，坏路径上再补一次。
     if ($rank -eq 99 -and $s.status -eq 0 -and $s.stage -eq 'http') { [void]$zero.Add([int]$p) }
-    if ($rank -lt $bestRank) { $bestRank = $rank; $best = $p; $bestStatus = $s.status }
+    if ($score -lt $bestScore) { $bestScore = $score; $bestRank = $rank; $best = $p; $bestStatus = $s.status }
     if ($s.status -ne 0) {
       if ([string]$s.contentType -like 'application/json*') {
         if (-not $fallbackJson) { $fallbackJson = $p }
@@ -4535,7 +4598,8 @@ function Resolve-HostPort {
       $probed++
       [void]$order.Add([pscustomobject]@{ port = [int]$p; status = $s2.status; ms = $s2.ms; stage = $s2.stage; ct = [string]$s2.contentType; retry = $true; pass = 2 })
       $r2 = Get-HostFaceRank $s2.status
-      if ($r2 -lt $bestRank) { $bestRank = $r2; $best = $p; $bestStatus = $s2.status }
+      $sc2 = Get-HostFaceScore $s2.status ([string]$s2.contentType)
+      if ($sc2 -lt $bestScore) { $bestScore = $sc2; $bestRank = $r2; $best = $p; $bestStatus = $s2.status }
     }
   }
   # 没探的那些明确标成 unprobed —— 「没看过」和「看过没回」是两件事，消费方要能分清

@@ -2,7 +2,7 @@
 
 **A Windows-only, verify-before-you-stop restart engine for a DSH host.** It boots a throw-away instance in a temporary home on a free port, proves that this configuration can come up, and only then touches the instance that is serving you. The stop and the launch run from a detached supervisor or a scheduled task, so the host dying cannot take the executor with it.
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 / 0.4.0-rc.1 · MIT
 
 English | [中文](README.zh.md)
 
@@ -63,7 +63,7 @@ It does not provide "return to the previous conversation after the restart": the
 | OS | Windows 10 / 11 | The engine targets Windows only; elsewhere there is no PowerShell and the tools fail with an explicit error |
 | PowerShell | `pwsh` 7.4+ | A verified restart needs `Start-Process -Environment`. With only 5.1, `-Status` / `-DryRun` / `-Stop` / `-Start` / `-Fast` work, and any action that needs deep verification aborts before the stop with exit code 2 `engine-requires-pwsh` |
 | Node.js | ≥ 20 | The plugin itself runs on Node ≥ 20, and the detached launcher `lib/delayed-spawn.mjs` uses the host's `node`. DSH Desktop 0.3.0-rc.2 bundles Node 24.22.3 (runtime requirement `^24.22.3 \|\| >=26.13.1`) and has no `resources/runtime/bin/node.exe` (only `node\node.cmd`) |
-| DSH | 0.2.x and 0.3.0-rc.2–rc.4 (`>=0.2.1-rc.1 <0.4.0-0`) | See `dsh.compatibility` in `package.json`; 0.3.0 final and later 0.3.x releases are not claimed |
+| DSH | 0.2.x, 0.3.0-rc.2–rc.4, and 0.4.0-rc.1 (`>=0.2.1-rc.1 <0.5.0-0`) | See `dsh.compatibility` in `package.json`; 0.3.0 final and later 0.3.x releases are not claimed. 0.4.0-rc.1 support covers workspace v3 storage and HTML-over-JSON host-port selection |
 | Rights | Able to terminate the host process | Usually no elevation for a host started by the same user; the scheduled task registers as `HighestAvailable` |
 
 ---
@@ -713,7 +713,7 @@ So treat "not verified" as "not tried", not as "broken" — but do not make your
 
 ```powershell
 npm test                                  # node --check + unit / contract tests
-npm run probe                             # slow probes: port face / crash attribution + userData / budget formulas / clean GUI env
+npm run probe                             # slow probes: port face / stale shell / crash + userData / budget / clean GUI env / workspace v3 preflight
 node test/parity.mjs                      # asserts every docs/parity-matrix.md row has an implementation and evidence
 pwsh -NoProfile -File scripts\check-encoding.ps1
 powershell.exe -NoProfile -File scripts\check-encoding.ps1
@@ -741,11 +741,12 @@ scripts/check-encoding.ps1    encoding / newline / dual-engine parser check
 install.ps1               add to profile + write the PATH shim
 test/selftest.mjs         unit and contract tests
 test/probe-hostport.ps1   real-socket check of -Status' port selection (extracts the engine's own
-                          Resolve-HostPort / Invoke-HttpProbe and drives them against two live faces)
+                          Get-HostFaceScore / Resolve-HostPort / Invoke-HttpProbe and drives them against two live faces)
 test/probe-desktop-watchdog.ps1 crash-record attribution / userData discovery probe (fake APPDATA)
 test/probe-budget.ps1     budget text vs formula consistency (five modes)
 test/probe-clean-env.ps1  GUI launch environment: ELECTRON_RUN_AS_NODE must be deleted, not blanked
 test/probe-stale-shell.ps1 stale Electron shell filtering (fake process table, no real process killed)
+test/probe-workspace-v3.ps1 Test-StoragePreflight against v2/v3 workspace fixtures (valid, dangling env, shared env, bad resources)
 docs/parity-matrix.md     capability matrix (source position, target, verification per row)
 docs/migration.md         switching from the old engine and rolling back
 ```

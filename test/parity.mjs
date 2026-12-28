@@ -1083,6 +1083,13 @@ PROBES['D-20'] = [
     { file: ENGINE, inFunction: 'Get-DesktopInstances', has: /Get-AuxPortHintPlan/ },
     { file: ENGINE, inFunction: 'Save-AuxPortHint', has: /Sort-Object -Unique/ },
 ];
+PROBES['D-23'] = [
+    { file: ENGINE, inFunction: 'Get-HostFaceScore', has: /text\/html/, note: 'HTML host faces get the best content-type rank' },
+    { file: ENGINE, inFunction: 'Get-HostFaceScore', has: /application\/json/, note: 'JSON-only APIs are penalized' },
+    { file: ENGINE, inFunction: 'Resolve-HostPort', has: /Get-HostFaceScore \$s\.status/, note: 'selection uses status plus content type, not status alone' },
+    { file: ENGINE, inFunction: 'Resolve-HostPort', has: /\$bestScore -le 1 -and -not \$ProbeAll/, note: 'a JSON 401 does not trigger early exit before the HTML face is probed' },
+    { file: ENGINE, inFunction: 'Resolve-HostPort', has: /if \(\$bestRank -lt 99\)/, note: 'timed-out faces remain fallback candidates only, never a picked ready face' },
+];
 PROBES['D-10'] = [{ file: ENGINE, inFunction: 'Get-ResidualChildren', has: /Get-Process -Name node/ }];
 PROBES['D-11'] = [{ file: ENGINE, inFunction: 'Remove-OrphanDshChildren', has: /deepseek-ai\|codegraph/ }, { file: ENGINE, inFunction: 'Remove-OrphanDshChildren', has: /if \(\$ppid -gt 0 -and \(Get-Process -Id \$ppid/ }];
 
@@ -1411,6 +1418,14 @@ PROBES['WS-03'] = [
     { file: 'scripts/workspace-store-doctor.mjs', has: /RECONCILE/ },
     { file: 'scripts/workspace-store-doctor.mjs', has: /droppedSubagent/ },
     { file: 'scripts/workspace-store-doctor.mjs', has: /sessionIds = keep/ },
+];
+PROBES['WS-04'] = [
+    { file: ENGINE, inFunction: 'Test-StoragePreflight', has: /\$unitVersion -ne 2 -and \$unitVersion -ne 3/, note: 'preflight accepts workspace v2 and v3' },
+    { file: ENGINE, inFunction: 'Test-StoragePreflight', has: /tables\.environments/, note: 'v3 environments table is checked' },
+    { file: ENGINE, inFunction: 'Test-StoragePreflight', has: /defaultEnvironmentId/, note: 'v3 workspace ownership is checked' },
+    { file: 'scripts/workspace-store-doctor.mjs', has: /function workspacePath\(state, rec\)/, note: 'doctor resolves v3 paths through environments' },
+    { file: 'scripts/workspace-store-doctor.mjs', has: /const wpath = workspacePath\(state, rec\)/, note: 'duplicate-path detection uses v3 paths' },
+    { file: 'scripts/workspace-store-doctor.mjs', has: /const wsPath = workspacePath\(ws, rec\)/, note: 'reconcile uses v3 paths' },
 ];
 
 

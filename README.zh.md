@@ -2,7 +2,7 @@
 
 **Windows 专用、先验证后停机的 DSH 宿主重启引擎。** 它先在一个临时 home + 空闲端口上真启一个一次性实例，证明这次的配置组合能起得来，才允许碰正在服务的那个实例；停机由计划任务或分离进程执行，宿主死掉不会带走执行者。
 
-`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 · MIT
+`@brainzombie/dsh-restart-win` · Windows 10/11 · Node ≥ 20 · DSH 0.2.x / 0.3.0-rc.2–rc.4 / 0.4.0-rc.1 · MIT
 
 [English](README.md) | 中文
 
@@ -63,7 +63,7 @@
 | 操作系统 | Windows 10 / 11 | 引擎只面向 Windows；在其它平台上没有可用的 PowerShell，工具会直接报错 |
 | PowerShell | `pwsh` 7.4+ | 验证型重启需要 `Start-Process -Environment`。只有 5.1 时，`-Status`/`-DryRun`/`-Stop`/`-Start`/`-Fast` 可用，需要深度验证的动作会以退出码 2 `engine-requires-pwsh` 在停机前中止 |
 | Node.js | ≥ 20 | 插件本身要求 Node ≥ 20，分离执行器 `lib/delayed-spawn.mjs` 也沿用宿主的 `node`。DSH Desktop 0.3.0-rc.2 自带 Node 24.22.3（运行时要求 `^24.22.3 \|\| >=26.13.1`），且不再有 `resources/runtime/bin/node.exe`（只有 `node\node.cmd`） |
-| DSH | 0.2.x 与 0.3.0-rc.2–rc.4（`>=0.2.1-rc.1 <0.4.0-0`） | 见 `package.json` 的 `dsh.compatibility`；不宣称兼容 0.3.0 正式版及更晚的 0.3.x 版本 |
+| DSH | 0.2.x、0.3.0-rc.2–rc.4 与 0.4.0-rc.1（`>=0.2.1-rc.1 <0.5.0-0`） | 见 `package.json` 的 `dsh.compatibility`；不宣称兼容 0.3.0 正式版及更晚的 0.3.x 版本。0.4.0-rc.1 支持 workspace v3 存储与 HTML 优先于 JSON 的宿主选面 |
 | 权限 | 能终止宿主进程 | 同一个用户启动的宿主通常无需提权；计划任务按 `HighestAvailable` 注册 |
 
 ---
@@ -795,7 +795,7 @@ CLI 直接跑（`dsh-restart-win -Start`）时每一行阶段输出都会实时�
 
 ```powershell
 npm test                                  # node --check + 单测/契约测试
-npm run probe                             # 慢探针：端口选面 / 崩溃记录与 userData / 预算公式 / GUI 干净环境
+npm run probe                             # 慢探针：端口选面 / 残留壳 / 崩溃记录与 userData / 预算公式 / GUI 干净环境 / workspace v3 预检
 node test/parity.mjs                      # 把 docs/parity-matrix.md 的每一行断言成「有实现 + 有证据」
 pwsh -NoProfile -File scripts\check-encoding.ps1
 powershell.exe -NoProfile -File scripts\check-encoding.ps1
@@ -822,12 +822,13 @@ scripts/dsh-restart.task.xml  计划任务模板（占位符版）
 scripts/check-encoding.ps1    编码 / 换行 / 双引擎 Parser 校验
 install.ps1               装 profile + 写 PATH shim
 test/selftest.mjs         单测与契约测试
-test/probe-hostport.ps1   真 socket 验证 -Status 的选面（从引擎里抽出 Resolve-HostPort /
+test/probe-hostport.ps1   真 socket 验证 -Status 的选面（从引擎里抽出 Get-HostFaceScore / Resolve-HostPort /
                           Invoke-HttpProbe 原样执行，对面是两个真实的 HTTP 面）
 test/probe-desktop-watchdog.ps1 崩溃记录归属 / userData 发现探针（fake APPDATA）
 test/probe-budget.ps1     预算文本与公式一致性探针（五种模式）
 test/probe-clean-env.ps1  GUI 拉起环境：ELECTRON_RUN_AS_NODE 必须删除、不能置空
 test/probe-stale-shell.ps1 残留 Electron 壳筛选探针（假进程表，不杀真实进程）
+test/probe-workspace-v3.ps1 用真 Test-StoragePreflight 验证 v2/v3 workspace fixture（合法、悬空环境、共用环境、坏资源）
 docs/parity-matrix.md     功能对照表（每行有旧实现位置、目标位置、验证方式）
 docs/migration.md         从旧引擎切换与回退
 ```

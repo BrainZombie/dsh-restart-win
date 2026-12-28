@@ -90,6 +90,23 @@ const isIso = (v) => typeof v === 'string' && Number.isFinite(Date.parse(v)) && 
 const isStr = (v) => typeof v === 'string';
 const isStrArray = (v) => Array.isArray(v) && v.every(isStr);
 
+// DSH 0.4 workspace.json v3 stores each workspace's directory in
+// tables.environments[defaultEnvironmentId].resources[0].path
+// (the v2 rec.path field is gone). Keep v2 readable and resolve both forms.
+function environmentPath(env) {
+  if (!env || typeof env !== 'object') return undefined;
+  if (!Array.isArray(env.resources) || env.resources.length === 0) return undefined;
+  const first = env.resources[0];
+  if (!first || first.kind !== 'dir' || !isStr(first.path)) return undefined;
+  return first.path;
+}
+function workspacePath(state, rec) {
+  if (!rec || typeof rec !== 'object') return undefined;
+  if (isStr(rec.path)) return rec.path;
+  if (!isStr(rec.defaultEnvironmentId)) return undefined;
+  return environmentPath(state?.tables?.environments?.[rec.defaultEnvironmentId]);
+}
+
 if (!fs.existsSync(WS_FILE)) {
   die(1, `找不到 ${WS_FILE}\n用 --home <dir> 指定 DSH_HOME，或确认 DSH 至少启动过一次。`);
 }
@@ -120,7 +137,8 @@ function inspect(state, { fix = false } = {}) {
   const warn = (where, msg) => warnings.push({ where, msg });
 
   if (!state.unit || state.unit.name !== 'workspace') err('unit', `unit.name 应为 'workspace'，实际 ${JSON.stringify(state.unit?.name)}`);
-  if (state.unit?.version !== 2) err('unit', `unit.version 应为 2，实际 ${JSON.stringify(state.unit?.version)}`);
+  const unitVersion = state.unit?.version;
+  if (unitVersion !== 2 && unitVersion !== 3) err('unit', `unit.version 应为 2 或 3，实际 ${JSON.stringify(unitVersion)}`);
 
   const g = state.global;
   if (!g || typeof g !== 'object') {
@@ -152,9 +170,14 @@ function inspect(state, { fix = false } = {}) {
       err(w, '记录不是对象');
       continue;
     }
-    for (const key of ['path', 'title']) {
+    const requiredKeys = unitVersion === 3 ? ['title'] : ['path', 'title'];
+    for (const key of requiredKeys) {
       if (!isStr(rec[key])) err(`${w}.${key}`, `应为 string，实际 ${typeof rec[key]}`);
       else if (!rec[key]) warn(`${w}.${key}`, '为空字符串');
+    }
+    if (unitVersion === 3) {
+      if (!isStr(rec.defaultEnvironmentId)) err(`${w}.defaultEnvironmentId`, `应为 string，实际 ${typeof rec.defaultEnvironmentId}`);
+      else if (!state.tables?.environments || !state.tables.environments[rec.defaultEnvironmentId]) err(`${w}.defaultEnvironmentId`, `引用了不存在的环境 ${rec.defaultEnvironmentId}`);
     }
     for (const key of ['createdAt', 'updatedAt']) {
       const v = rec[key];
@@ -178,6 +201,33 @@ function inspect(state, { fix = false } = {}) {
     }
   }
 
+  if (unitVersion === 3) {
+    const envTable = state.tables?.environments;
+    if (!envTable || typeof envTable !== 'object') {
+      err('tables.environments', '缺少 environments 表');
+    } else {
+      for (const [eid, env] of Object.entries(envTable)) {
+        const ew = `tables.environments['${eid}']`;
+        if (!env || typeof env !== 'object') { err(ew, '记录不是对象'); continue; }
+        if (!Array.isArray(env.resources) || env.resources.length === 0) {
+          err(`${ew}.resources`, '应为至少一个目录资源的非空数组');
+        } else {
+          let bad = null;
+          for (const item of env.resources) if (!item || item.kind !== 'dir' || !isStr(item.path)) bad = item;
+          if (bad) err(`${ew}.resources`, `包含无效资源 ${JSON.stringify(bad)}；应为 { kind: 'dir', path: string }`);
+        }
+        for (const key of ['createdAt', 'updatedAt']) if (!isIso(env[key])) err(`${ew}.${key}`, '应为 ISO-8601 字符串');
+      }
+      const envOwners = new Map();
+      for (const [wid, rec] of Object.entries(tables)) {
+        if (!rec || typeof rec !== 'object' || !isStr(rec.defaultEnvironmentId)) continue;
+        if (!envTable[rec.defaultEnvironmentId]) continue;
+        if (envOwners.has(rec.defaultEnvironmentId)) err('tables.environments', `环境 ${rec.defaultEnvironmentId} 同时被 ${envOwners.get(rec.defaultEnvironmentId)} 和 ${wid} 引用`);
+        else envOwners.set(rec.defaultEnvironmentId, wid);
+      }
+    }
+  }
+
   // 交叉校验
   const ids = Object.keys(tables);
   const order = g.workspaceIds ?? [];
@@ -197,9 +247,10 @@ function inspect(state, { fix = false } = {}) {
   const byPath = new Map();
   const bySession = new Map();
   for (const [wid, rec] of Object.entries(tables)) {
-    if (!isStr(rec?.path)) continue;
-    if (byPath.has(rec.path)) err('tables.workspaces', `两个工作区指向同一路径 ${rec.path}`);
-    byPath.set(rec.path, wid);
+    const wpath = workspacePath(state, rec);
+    if (!isStr(wpath)) continue;
+    if (byPath.has(wpath)) err('tables.workspaces', `两个工作区指向同一路径 ${wpath}`);
+    byPath.set(wpath, wid);
     for (const id of Array.isArray(rec.sessionIds) ? rec.sessionIds : []) {
       if (bySession.has(id)) err('tables.workspaces', `会话 ${id} 同时挂在 ${bySession.get(id)} 和 ${wid} 下`);
       bySession.set(id, wid);
@@ -495,7 +546,8 @@ if (RECONCILE) {
 
   // 第一遍：清点现有花名册
   for (const [wid, rec] of Object.entries(tables)) {
-    const pathKey = canon(rec.path);
+    const wsPath = workspacePath(ws, rec);
+    const pathKey = canon(wsPath ?? '');
     const keep = [];
     let droppedSub = 0;
     let droppedForeign = 0;
@@ -528,12 +580,12 @@ if (RECONCILE) {
     report.droppedForeign += droppedForeign;
     report.droppedMissing += droppedMissing;
     report.deduped += deduped;
-    report.workspaces.push({ id: wid, title: rec.title, path: rec.path, before: Array.isArray(rec.sessionIds) ? rec.sessionIds.length : 0, after: keep.length, droppedSub, droppedForeign, droppedMissing, deduped });
+    report.workspaces.push({ id: wid, title: rec.title, path: wsPath ?? '', before: Array.isArray(rec.sessionIds) ? rec.sessionIds.length : 0, after: keep.length, droppedSub, droppedForeign, droppedMissing, deduped });
   }
 
   // 第二遍：把磁盘上未登记的主会话补回对应工作区
   const byPath = new Map();
-  for (const [wid, rec] of Object.entries(tables)) byPath.set(canon(rec.path), wid);
+  for (const [wid, rec] of Object.entries(tables)) { const p = workspacePath(ws, rec); if (isStr(p)) byPath.set(canon(p), wid); }
   const additions = new Map(); // wid -> [{id, mtimeMs}]
   let unattached = 0;
   for (const [id, info] of sessions) {
@@ -554,12 +606,13 @@ if (RECONCILE) {
 
   // 组装新花名册：保留原顺序，再按 mtime 倒序追加新成员
   for (const [wid, rec] of Object.entries(tables)) {
+    const wsPath = workspacePath(ws, rec);
     const keep = [];
     const seen = new Set();
     for (const id of Array.isArray(rec.sessionIds) ? rec.sessionIds : []) {
       const info = sessions.get(id);
       if (!info || info.depth > 0) continue;
-      if (!info.cwd || canon(info.cwd) !== canon(rec.path)) continue;
+      if (!info.cwd || canon(info.cwd) !== canon(wsPath ?? '')) continue;
       if (seen.has(id)) continue;
       seen.add(id);
       keep.push(id);

@@ -44,8 +44,9 @@ window.__ModuleLoader__.load({
 
     // ─────────────────────────────────────────────────────── 小工具
     function Glyph(size) {
+      var s = typeof size === 'number' ? size : (size && typeof size.size === 'number' ? size.size : 16)
       return h('svg', {
-        viewBox: '0 0 16 16', width: size || 16, height: size || 16, fill: 'none',
+        viewBox: '0 0 16 16', width: s, height: s, fill: 'none',
         stroke: 'currentColor', strokeWidth: 1.35, strokeLinecap: 'round', strokeLinejoin: 'round',
         'aria-hidden': true, style: { display: 'block' },
       },

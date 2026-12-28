@@ -17,11 +17,12 @@
  *   - the four tool definitions load and behave in a host-free process.
  */
 import assert from 'node:assert/strict';
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
+import vm from 'node:vm';
 
 import {
     ACTIONS,
@@ -2065,6 +2066,110 @@ test('crash records without a shell pid are never attributed to a main process',
     const body = source.slice(start, end === -1 ? source.length : end);
     assert.match(body, /shellPid -le 0/, 'an un-attributable crash file must be skipped');
     assert.match(body, /shellPid -ne \$MainPid_/, 'a crash file for another pid must be skipped');
+});
+
+// --------------------------------------------------------------------------
+// Workspace store v3 / browser client compatibility
+// --------------------------------------------------------------------------
+
+const ISO = '2026-12-28T00:00:00.000Z';
+
+function workspaceFixture(version) {
+    if (version === 2) {
+        return {
+            unit: { name: 'workspace', version: 2 },
+            global: { initialized: true, workspaceIds: ['ws-a'], archivedSessionIds: [], pinnedSessionIds: [] },
+            tables: {
+                workspaces: {
+                    'ws-a': { path: 'C:\\work\\a', title: 'A', sessionIds: [], createdAt: ISO, updatedAt: ISO },
+                },
+            },
+        };
+    }
+    return {
+        unit: { name: 'workspace', version: 3 },
+        global: { initialized: true, workspaceIds: ['ws-a', 'ws-b'], archivedSessionIds: [], pinnedSessionIds: [] },
+        tables: {
+            workspaces: {
+                'ws-a': { title: 'A', defaultEnvironmentId: 'env-a', sessionIds: [], createdAt: ISO, updatedAt: ISO },
+                'ws-b': { title: 'B', defaultEnvironmentId: 'env-b', sessionIds: [], createdAt: ISO, updatedAt: ISO },
+            },
+            environments: {
+                'env-a': { resources: [{ kind: 'dir', path: 'C:\\work\\a' }], createdAt: ISO, updatedAt: ISO },
+                'env-b': { resources: [{ kind: 'dir', path: 'C:\\work\\b' }], createdAt: ISO, updatedAt: ISO },
+            },
+        },
+    };
+}
+
+function runDoctor(name, state) {
+    const home = join(ROOT, `doctor-${name}`);
+    mkdirSync(join(home, 'storages'), { recursive: true });
+    writeFileSync(join(home, 'storages', 'workspace.json'), `${JSON.stringify(state, null, 2)}\n`);
+    const result = spawnSync(
+        process.execPath,
+        [join(fileURLToPath(new URL('..', import.meta.url)), 'scripts', 'workspace-store-doctor.mjs'), '--home', home, '--check', '--json'],
+        { encoding: 'utf8' },
+    );
+    return { status: result.status, report: JSON.parse(result.stdout) };
+}
+
+test('workspace-store-doctor accepts v2 and v3 stores, and resolves v3 environment paths', () => {
+    const v2 = runDoctor('v2', workspaceFixture(2));
+    assert.equal(v2.status, 0);
+    assert.deepEqual(v2.report.errors, []);
+
+    const v3 = runDoctor('v3', workspaceFixture(3));
+    assert.equal(v3.status, 0);
+    assert.equal(v3.report.workspaces, 2);
+    assert.deepEqual(v3.report.errors, []);
+    assert.deepEqual(v3.report.warnings, []);
+});
+
+test('workspace-store-doctor reports v3 duplicate environment paths and dangling environment references', () => {
+    const duplicate = workspaceFixture(3);
+    duplicate.tables.environments['env-b'].resources = [{ kind: 'dir', path: 'C:\\work\\a' }];
+    const duplicateResult = runDoctor('v3-dup', duplicate);
+    assert.equal(duplicateResult.status, 1);
+    assert.ok(duplicateResult.report.errors.some((e) => /两个工作区指向同一路径/.test(e.msg)), JSON.stringify(duplicateResult.report.errors));
+
+    const missing = workspaceFixture(3);
+    delete missing.tables.environments['env-b'];
+    const missingResult = runDoctor('v3-missing', missing);
+    assert.equal(missingResult.status, 1);
+    assert.ok(missingResult.report.errors.some((e) => /引用了不存在的环境 env-b/.test(e.msg)), JSON.stringify(missingResult.report.errors));
+});
+
+test('browser client Glyph accepts numeric sizes and DSH 0.4 icon size objects', () => {
+    const root = fileURLToPath(new URL('..', import.meta.url));
+    const source = readFileSync(join(root, 'client.js'), 'utf8');
+    let entry;
+    vm.runInNewContext(source, {
+        window: { __ModuleLoader__: { load(definition) { entry = definition; } } },
+    }, { filename: 'client.js' });
+    assert.equal(entry.id, '@brainzombie/dsh-restart-win');
+
+    const plugin = entry.factory((name) => {
+        assert.equal(name, 'react');
+        return {
+            Component: class { },
+            createElement(type, props, ...children) { return { type, props, children }; },
+        };
+    });
+    let definition;
+    plugin.apply({
+        effect(fn) { return fn(); },
+        sidebarRightTabs: { register(def) { definition = def; return () => { }; } },
+        slots: { inject(name, fn) { return fn(); }, register() { return () => { }; } },
+    });
+    const icon = definition?.guide?.[0]?.icon;
+    assert.equal(typeof icon, 'function');
+    assert.equal(icon(16).props.width, 16);
+    assert.equal(icon(16).props.height, 16);
+    assert.equal(icon({ size: 20 }).props.width, 20);
+    assert.equal(icon({ size: 20 }).props.height, 20);
+    assert.equal(icon({}).props.width, 16);
+    assert.equal(icon().props.width, 16);
 });
 
 // --------------------------------------------------------------------------

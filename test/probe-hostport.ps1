@@ -7,6 +7,7 @@
 #        B = 宿主认证面（401 + text/plain；前 N 次请求故意拖过读超时）
 #   3) 断言四种形状：
 #        healthy   401 面正常 → 选 B（好路径不多花第二遍）
+#        html-vs-json  同状态码时 JSON-only 插件 API 在低端口，HTML 宿主面仍胜出
 #        busy      401 面第一次读超时 → 第二遍补探后仍选 B（这就是 2026-11-27 的 -Status bug）
 #        plain404  两个都是 404 → 选非 JSON 的那个（JSON 兜底面永远排在最后）
 #        dead401   401 面两次都不回 → 退回 JSON 兜底面并如实报 404（不假装就绪）
@@ -31,7 +32,7 @@ function Get-FunctionText([string]$Name) {
   return $hits[0].Extent.Text
 }
 
-$names = @('Get-HostFaceRank', 'Get-HttpStatusCodeDetail', 'Invoke-HttpProbe', 'Resolve-HostPort',
+$names = @('Get-HostFaceRank', 'Get-HostFaceScore', 'Get-HttpStatusCodeDetail', 'Invoke-HttpProbe', 'Resolve-HostPort',
            'Get-JsonField', 'Get-AuxPortHint', 'Save-AuxPortHint', 'Get-AuxPortHintPlan')
 $texts = @{}
 foreach ($n in $names) { $texts[$n] = Get-FunctionText $n }
@@ -58,12 +59,15 @@ function Get-FreePort {
 }
 
 function Invoke-Faces {
-  param([string]$Mode, [int]$DelayMs, [int]$DelayCount, [scriptblock]$Assert)
+  param([string]$Mode, [int]$DelayMs, [int]$DelayCount, [scriptblock]$Assert, [string]$ModeA = 'json404')
   $a = Get-FreePort; $b = Get-FreePort
   while ($b -eq $a) { $b = Get-FreePort }
+  # Keep the JSON API on the lower port so an early "best == 401" exit would
+  # really skip the HTML face; the HTML face must still win.
+  if ($a -gt $b) { $t = $a; $a = $b; $b = $t }
   $out = Join-Path $work ("faces-{0}.out" -f [guid]::NewGuid().ToString('N').Substring(0, 6))
   $err = Join-Path $work ("faces-{0}.err" -f [guid]::NewGuid().ToString('N').Substring(0, 6))
-  $proc = Start-Process -FilePath $node -ArgumentList @($fixture, $a, $b, $Mode, $DelayMs, $DelayCount) `
+  $proc = Start-Process -FilePath $node -ArgumentList @($fixture, $a, $b, $Mode, $DelayMs, $DelayCount, $ModeA) `
             -WorkingDirectory $work -WindowStyle Hidden -PassThru `
             -RedirectStandardOutput $out -RedirectStandardError $err
   try {
@@ -120,6 +124,24 @@ Invoke-Faces -Mode '404' -DelayMs 0 -DelayCount 0 -Assert {
   Write-Host ("  [plain404] A={0}(json) B={1}(text) -> pick={2}/{3} ct={4}" -f $a, $b, $pick.port, $pick.status, $pick.contentType)
   Assert-True '非 JSON 的 404 胜出' ([int]$pick.port -eq $b) ("pick=" + $pick.port + " expected=" + $b)
   Assert-True '状态码 404（如实报，不假装就绪）' ([int]$pick.status -eq 404) ("status=" + $pick.status)
+}
+
+# ---- 3b. same-status JSON API on the lower port vs HTML host face: HTML must win
+Invoke-Faces -Mode 'html401' -DelayMs 0 -DelayCount 0 -ModeA 'json401' -Assert {
+  param($a, $b, $pick, $sec)
+  Write-Host ("  [json401-vs-html401] A={0}(json401) B={1}(html401) -> pick={2}/{3} ct={4}" -f $a, $b, $pick.port, $pick.status, $pick.contentType)
+  Assert-True '选了 HTML 宿主面 B' ([int]$pick.port -eq $b) ("pick=" + $pick.port + " expected=" + $b)
+  Assert-True '状态码 401' ([int]$pick.status -eq 401) ("status=" + $pick.status)
+  Assert-True 'content-type 为 text/html' ([string]$pick.contentType -like 'text/html*') ("ct=" + $pick.contentType)
+  Assert-True 'JSON 面没有触发早退（两面都探过）' (@($pick.order | Where-Object { $_.stage -eq 'http' }).Count -ge 2) ("order=" + ($pick.order | ForEach-Object { "$($_.port):$($_.status):$($_.ct)" } | Out-String))
+}
+
+Invoke-Faces -Mode 'html200' -DelayMs 0 -DelayCount 0 -ModeA 'json200' -Assert {
+  param($a, $b, $pick, $sec)
+  Write-Host ("  [json200-vs-html200] A={0}(json200) B={1}(html200) -> pick={2}/{3} ct={4}" -f $a, $b, $pick.port, $pick.status, $pick.contentType)
+  Assert-True '状态码同为 200 时选 HTML 宿主面 B' ([int]$pick.port -eq $b) ("pick=" + $pick.port + " expected=" + $b)
+  Assert-True '状态码 200' ([int]$pick.status -eq 200) ("status=" + $pick.status)
+  Assert-True 'content-type 为 text/html' ([string]$pick.contentType -like 'text/html*') ("ct=" + $pick.contentType)
 }
 
 # ---- 4. dead 401: fall back to the JSON face and say 404

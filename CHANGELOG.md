@@ -1,5 +1,17 @@
 # 变更记录
 
+## 0.6.15 — DSH 0.4.0-rc.1：workspace v3、同 pid JSON API 选面与 0.4 图标尺寸
+
+2026-12-28。DSH `0.4.0-rc.1` 下桌面/web 宿主同时出现三个兼容面：`workspace.json` 升到 v3（目录从 workspace 记录移到 `tables.environments[id].resources[0].path`）；同一宿主进程除了 web 面还会监听 JSON-only 插件 API（本机为 `dsh-agent-api` 的 `127.0.0.1:17900`）；侧栏图标回调传入 `{ size }` 而不是数字。
+
+### 修法
+
+- 兼容声明 `engines.dsh` / `dsh.compatibility.dsh` 放宽为 `>=0.2.1-rc.1 <0.5.0-0`，覆盖 `0.4.0-rc.1`。
+- `Test-StoragePreflight` 与 `workspace-store-doctor.mjs` 接受 `workspace.json` v2/v3：v3 校验 `tables.environments` 的 `{ kind: 'dir', path }` 目录资源、ISO 时间戳、`defaultEnvironmentId` 非空且存在、环境归属唯一；doctor 的重复路径检查与 `--reconcile` 通过 `resources[0].path` 解析 v3 工作区目录（v2 路径保持原语义）。
+- `Resolve-HostPort` 增加 `Get-HostFaceScore`：状态码名次 × 10 + 内容类型权重（`text/html` 优先、`application/json` 重罚）；JSON 401/200 不再触发早退，继续探测可能存在的 HTML 宿主面；全部不就绪时仍按非 JSON → JSON 兜底，并将无响应端口排除在“已就绪”选择之外。
+- `client.js` 的 `Glyph` 图标同时接受数字与 `{ size: number }`，兼容 DSH 0.4 侧栏 `guide[].icon` 调用形态。
+- 新增 selftest（workspace-store-doctor v2/v3、v3 重复目录/悬空环境、client Glyph）与 `probe-hostport.ps1` 真 socket 场景（低端口 JSON 401/200 对高端口 HTML 401/200）；新增 `test/probe-workspace-v3.ps1` 真函数验证启动预检 v3 场景；parity 增加 D-23、WS-04。
+
 ## 0.6.14 — 冷启动前回收占用 userData 的残留 Electron 壳
 
 2026-12-24。修的是 `dsh-restart-win` 0.6.13 在冷启动/桌面重启时的一个真实失败形状：旧 Electron 主进程已经没有窗口、renderer 和 `dsh-desktop-host` 子进程，但还占着 `%APPDATA%\@deepseek-ai\dsh-desktop` 的单实例/缓存锁。引擎的桌面实例发现只认带宿主子进程的实例，于是把它当成冷启动，拉起的新主进程随后因 `Unable to move the cache: 拒绝访问 (0x5)` 立刻退出，最终 `ready-failed:exited` rc=8。
