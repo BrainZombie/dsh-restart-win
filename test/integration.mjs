@@ -25,7 +25,7 @@
  */
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -639,7 +639,11 @@ testUnless(
         const marker = join(dir, 'wmi-marker.txt');
         assert.ok(await waitFor(() => existsSync(marker), 20000), 'the WMI-created engine must run and write its marker');
         const text = readFileSync(marker, 'utf8').replace(/^\uFEFF/, '').trim();
-        assert.equal(text, `ok|${launchFile}|0|${admin}|${dir}`);
+        const fields = text.split('|');
+        const cwd = fields.pop();
+        assert.deepEqual(fields, ['ok', launchFile, '0', admin]);
+        // Windows can expand an 8.3 TEMP path when setting the working directory.
+        assert.equal(realpathSync.native(cwd), realpathSync.native(dir));
     },
 );
 
