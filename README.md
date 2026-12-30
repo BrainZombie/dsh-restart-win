@@ -652,6 +652,10 @@ This plugin **kills and restarts the DSH host you are using**. You own the conse
 
 ## 13. Troubleshooting
 
+**Access denied during a Windows restart.** The detached engine uses WMI to retain the caller's rights. The Explorer fallback can run with fewer rights. Since 0.6.17, `elev-gate` checks elevation and requests `PROCESS_TERMINATE` for the web host or Desktop main process, immediately closing the handle. A non-elevated engine facing an elevated host, or a confirmed access denial, stops the operation before deep verification. An inconclusive probe logs a warning. The check covers the root process only. Check the failed PID if a child later refuses to exit.
+
+If the handoff is unconfirmed, check the original run's result before trying again. Use `-ViaTask` explicitly only when the registered task targets the intended instance and you want a full restart. It uses its registered parameters, and dispatch alone does not confirm a successful restart.
+
 Look at three places first: the tool's `error` (or the CLI's stderr), the last line of `<stateDir>\dsh-restart.log`, and the last record in `<stateDir>\restart-history.jsonl`.
 
 **The app shows *应用无法启动/Web RPC failed* although the host is listening.** A third-party install can hoist an older `@deepseek-ai/dsh-settings` (or another base package) into the profile's `node_modules`, shadowing the app's copy; the `settings` service then never registers and the welcome window's RPC fails. Run `dsh-restart-win -CheckShadowed` (the engine also does it before every launch and moves the offenders to `.stale-packages`).
@@ -671,7 +675,7 @@ Look at three places first: the tool's `error` (or the CLI's stderr), the last l
 | 3 `storage-invalid` | `<DSH_HOME>\storages\workspace.json` fails the schema preflight (a numeric `createdAt`/`updatedAt` epoch is the classic case) | Run `node scripts\workspace-store-doctor.mjs --check`; with the host stopped, `--fix --apply`. A broken record makes the whole `workspace` domain FAILED on the next boot |
 | 4 `verify-failed` / `verify-only-failed` | The isolated instance would not start | Read the logs in the kept `dsh-verify.*` directory; usual causes are a missing `node_modules` or missing symlink privilege |
 | 5 `gate-blocked` | An unfinished configuration transaction or lock file | Clear `*.transaction` / `RECOVERY_REQUIRED*` first; the log prints the stale-lock recovery command |
-| 6 `stop-failed` | Insufficient rights, or the process survived | Read the `Access is denied` section and its two ways out; retry from the same user or an elevated shell |
+| 6 `stop-failed` | Insufficient rights, or the process survived | Check `elev-gate` and the affected PID. Retry from a shell allowed to stop that instance. |
 | 7 `port-busy` | The old instance is gone but the port is still held | Find the owner (`netstat -ano -p TCP`) and clear it deliberately |
 | 8 `ready-failed:timeout` | The new host was not ready within budget | Raise `readySec`; read `host.<hostKind>.err.log` (on a web host: `host.web.err.log`) |
 | 8 `ready-failed:exited` | The new host started and immediately exited | Read the tail of `host.<hostKind>.err.log` / `.out.log`; usually the launch command or the profile |

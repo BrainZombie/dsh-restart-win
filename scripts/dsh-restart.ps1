@@ -879,10 +879,8 @@ function Invoke-ViaTask {
 
 function Test-Elevation {
   <#
-    提权检测（TokenElevationType：1=Default 未提升 / 2=Full 已提升 / 3=Limited 筛选令牌）。
-    为什么需要：Windows 不允许**未提升**进程终止**已提升**进程（Access is denied）。
-    本机真实场景：宿主曾从管理员窗口启动 → 之后从普通窗口跑 dsh-restart 必然停在「停不掉」，
-    而 taskkill 只回一句 Access is denied，看不出根因。所以这里在动手前就判定并给方案。
+    TokenElevationType 描述令牌类型，TokenElevation 判断是否提升。
+    Explorer 交接可能让重启引擎降权。即使能打开主进程，也不能据此推断能以相同权限重启。
   #>
   try {
     if (-not ('DshElev' -as [type])) {
@@ -894,33 +892,42 @@ public static class DshElev {
   [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr GetCurrentProcess();
   [DllImport("advapi32.dll", SetLastError=true)] static extern bool GetTokenInformation(IntPtr tok, int cls, out int info, int len, out int ret);
   [DllImport("kernel32.dll")] static extern bool CloseHandle(IntPtr h);
-  public static int ElevationType() {
+  static int TokenValue(IntPtr process, int cls) {
     IntPtr tok;
-    if (!OpenProcessToken(GetCurrentProcess(), 0x0008, out tok)) return -1;
+    if (!OpenProcessToken(process, 0x0008, out tok)) return -1;
     int info, ret;
-    bool ok = GetTokenInformation(tok, 18, out info, 4, out ret);
+    bool ok = GetTokenInformation(tok, cls, out info, 4, out ret);
     CloseHandle(tok);
     return ok ? info : -1;
   }
-  public static bool Elevated() { return ElevationType() == 2; }
+  public static int ElevationType() { return TokenValue(GetCurrentProcess(), 18); }
+  public static int Elevated() { return TokenValue(GetCurrentProcess(), 20); }
 
   [DllImport("kernel32.dll", SetLastError=true)] static extern IntPtr OpenProcess(uint acc, bool inh, int pid);
 
-  // 探测「能不能动这个进程」：打开它的令牌失败就说明它比我们更特权（典型是它已提升而我们没有）。
-  // 返回 0 = 可查询（可以尝试终止）、1 = Access is denied、2 = 其他失败。
-  public static int CanQueryTargetToken(int pid) {
-    IntPtr h = OpenProcess(0x1000, false, pid);
-    if (h == IntPtr.Zero) return 1;
-    IntPtr tok;
-    bool ok = OpenProcessToken(h, 0x0008, out tok);
-    if (tok != IntPtr.Zero) CloseHandle(tok);
+  public static int TargetElevated(int pid) {
+    const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
+    IntPtr h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid);
+    if (h == IntPtr.Zero) return -1;
+    try { return TokenValue(h, 20); }
+    finally { CloseHandle(h); }
+  }
+
+  // 查询令牌成功并不代表能停机。只申请目标进程的终止权限，立即关闭句柄。
+  // 返回 Win32 错误码。此探测不发信号、不终止进程，也不修改当前令牌。
+  public static int TerminateAccessError(int pid) {
+    const uint PROCESS_TERMINATE = 0x0001;
+    IntPtr h = OpenProcess(PROCESS_TERMINATE, false, pid);
+    if (h == IntPtr.Zero) return Marshal.GetLastWin32Error();
     CloseHandle(h);
-    return ok ? 0 : 1;
+    return 0;
   }
 }
 '@ -ErrorAction Stop
     }
-    return [pscustomobject]@{ ok = $true; elevated = [DshElev]::Elevated(); type = [DshElev]::ElevationType() }
+    $flag = [DshElev]::Elevated()
+    if ($flag -lt 0) { return [pscustomobject]@{ ok = $false; elevated = $null; type = -1 } }
+    return [pscustomobject]@{ ok = $true; elevated = ($flag -gt 0); type = [DshElev]::ElevationType() }
   } catch {
     return [pscustomobject]@{ ok = $false; elevated = $null; type = -1 }
   }
@@ -2268,26 +2275,68 @@ function Format-KillOutput($Output, [int]$MaxSample = 3) {
   return ("共 " + $lines.Count + " 行（" + $summary + "）；样本：" + $sample)
 }
 
+function Get-TerminateAccessError([int]$Pid_) {
+  # Test-Elevation 加载 DshElev 类型。Add-Type 不可用时让调用方按未知处理。
+  return [DshElev]::TerminateAccessError($Pid_)
+}
+
+function Get-TargetElevation([int]$Pid_) {
+  return [DshElev]::TargetElevated($Pid_)
+}
+
 function Test-StopPermission([int]$Pid_) {
-  <#
-    动手之前先判断「杀不杀得掉」。Windows 不允许未提升进程终止已提升进程，而这个判定
-    原本要等到 stop 阶段才暴露 —— 那时深度验证（约 60s、起一个临时实例）已经白跑了。
-    提前判死能省掉这段时间，也让失败落在一个说得清的位置上。
-    返回 @{ ok = 可以尝试终止; denied = 明确是权限边界; elevated = 自身是否提升; reason }
-  #>
   $elev = Test-Elevation
-  if (-not $elev.ok) { return [pscustomobject]@{ ok = $true; denied = $false; elevated = $null; reason = '自身提权状态未知' } }
-  if ($elev.elevated) { return [pscustomobject]@{ ok = $true; denied = $false; elevated = $true; reason = '自身已提升' } }
-  # 目标已消失时 OpenProcess 同样失败（探测回 1），会被误判成权限不足。实际是 discover
-  # 之后它自己退了，按可终止处理，让流程继续走冷启动分支。
+  $result = [pscustomobject]@{ ok = $true; denied = $false; elevated = $elev.elevated; reason = '终止权限未知'; verified = $false }
   if (-not (Get-Process -Id $Pid_ -ErrorAction SilentlyContinue)) {
-    return [pscustomobject]@{ ok = $true; denied = $false; elevated = $false; reason = '目标已不存在' }
+    $result.reason = '目标已消失'
+    return $result
   }
-  $probe = -1
-  try { $probe = [DshElev]::CanQueryTargetToken($Pid_) } catch { $probe = 2 }
-  if ($probe -eq 1) { return [pscustomobject]@{ ok = $false; denied = $true; elevated = $false; reason = '目标令牌打不开（更高完整性级别）' } }
-  if ($probe -eq 0) { return [pscustomobject]@{ ok = $true; denied = $false; elevated = $false; reason = '目标令牌可查询' } }
-  return [pscustomobject]@{ ok = $true; denied = $false; elevated = $false; reason = '探测无结论' }
+  # 分别检查提升状态和终止权限，避免降权重启，也覆盖独立的进程访问控制。
+  $targetElevation = -1
+  if ($elev.ok -and -not $elev.elevated) {
+    try { $targetElevation = Get-TargetElevation $Pid_ } catch { }
+  }
+  $err = $null
+  try { $err = Get-TerminateAccessError $Pid_ } catch { }
+  if (-not (Get-Process -Id $Pid_ -ErrorAction SilentlyContinue)) {
+    $result.reason = '目标已消失'
+  } elseif ($err -eq 5) {
+    $result.ok = $false
+    $result.denied = $true
+    $result.reason = 'PROCESS_TERMINATE 被拒绝（Access is denied，Win32=5）'
+  } elseif ($targetElevation -gt 0) {
+    $result.ok = $false
+    $result.denied = $true
+    $result.reason = '宿主已提升，当前引擎未提升，已阻止跨权限级别停机'
+  } elseif ($err -eq 0) {
+    $result.verified = $elev.ok -and ($elev.elevated -or $targetElevation -eq 0)
+    $result.reason = $(if ($result.verified) { '可获取 PROCESS_TERMINATE' } else { '可获取 PROCESS_TERMINATE，但提升状态未知' })
+  } elseif ($null -ne $err) {
+    $result.reason = "终止权限未知（Win32=$err）"
+  }
+  return $result
+}
+
+function Test-StopAccessGate([switch]$BeforeVerify) {
+  $permPid = $(if ($script:HostKind -eq 'desktop' -and $script:MainPid) { [int]$script:MainPid } else { $script:TargetPid })
+  if (-not $permPid) { return $true }
+  $perm = Test-StopPermission $permPid
+  if ($perm.ok) {
+    Add-Step 'elev-gate' "目标 pid=$permPid，$($perm.reason)" $(if ($perm.verified) { 'ok' } else { 'warn' })
+    return $true
+  }
+  $skipped = $(if ($BeforeVerify) { '已跳过深度验证。' } else { '' })
+  Add-Step 'elev-gate' "目标 pid=$permPid，$($perm.reason)。${skipped}未执行停机。" 'fail'
+  Add-Step 'elev-gate' '请核对宿主所属用户和权限，用有权停止该实例的窗口执行相同操作。' 'fail'
+  # -ViaTask 是另一次完整重启，不能代替只停，也不继承本次参数。
+  if (-not $Stop -and -not $ViaTaskInner) {
+    try {
+      if (Get-TaskRegistered) {
+        Add-Step 'elev-gate' '存在已注册任务。确认任务的目标和参数一致后，可显式用 dsh-restart -ViaTask 发起完整重启。' 'fail'
+      }
+    } catch { } # 附加建议不可覆盖原始拒绝原因
+  }
+  return $false
 }
 
 function Stop-DshInstance([int]$Pid_, [int]$WaitSeconds, [int]$MainPid_ = 0) {
@@ -2316,18 +2365,9 @@ function Stop-DshInstance([int]$Pid_, [int]$WaitSeconds, [int]$MainPid_ = 0) {
   }
   Add-Step 'stop' "进程 $Pid_ 仍未退出。taskkill /T/F rc=$rc2 输出：$(Format-KillOutput $o2)" 'fail'
 
-  # 权限边界判定：Windows 不允许未提升进程终止已提升进程。
-  # 与其丢一句 "Access is denied"，不如说清根因与两条出路。
-  $denied = ("$($o2 -join ' ')" -match 'Access is denied|拒绝访问')
-  if ($denied) {
-    $elev = Test-Elevation
-    $taskOk = Get-TaskRegistered
-    Add-Step 'stop-hint' ("taskkill 报 Access is denied —— 这是 Windows 的完整性级别边界：" +
-      "**未提升的进程杀不掉已提升的进程**（本机宿主常从管理员窗口启动，属于已提升）。" +
-      "当前进程 Elevated=" + $(if ($elev.ok) { $elev.elevated } else { '未知' }) + "。") 'fail'
-    Add-Step 'stop-hint' ("两条出路：① 在**管理员**窗口里重跑 dsh-restart（最直接）；" +
-      "② 先 dsh-restart -RegisterTask（需一次管理员），之后用 dsh-restart -ViaTask " +
-      "让计划任务以完整令牌执行 —— 任务当前" + $(if ($taskOk) { '已注册 ✓' } else { '未注册 ✗' }) + "。") 'fail'
+  # /T 也可能因子进程的权限失败。不要把整棵树的报错归因于宿主提权。
+  if ("$($o2 -join ' ')" -match 'Access is denied|拒绝访问') {
+    Add-Step 'stop-hint' 'taskkill 报 Access is denied。请核对宿主及子进程的所属用户、提升状态和访问权限，再从有相应权限的窗口重试。' 'fail'
   }
   return $false
 }
@@ -3104,10 +3144,10 @@ function Show-Status {
 
   # 提权状态：直接决定「能不能停掉宿主」（Windows 不允许未提升进程杀已提升进程）
   $elev = Test-Elevation
-  $elevText = if (-not $elev.ok) { '未知' } elseif ($elev.elevated) { '已提升（Full）' } else { '未提升（Default）' }
+  $elevText = if (-not $elev.ok) { '未知' } elseif ($elev.type -eq 2) { '已提升（Full）' } elseif ($elev.type -eq 3) { '未提升（Limited）' } elseif ($elev.elevated) { '已提升（Default）' } else { '未提升（Default）' }
   $elevColor = if ($elev.ok -and -not $elev.elevated) { 'Yellow' } else { 'Gray' }
   Write-Diag ("  当前令牌    : {0}  → {1}" -f $elevText,
-    $(if ($elev.ok -and -not $elev.elevated) { '若宿主是提升启动的，停机将 Access is denied；请用管理员窗口或 -ViaTask' } else { '可终止同等或更低完整性的宿主' })) -ForegroundColor $elevColor
+    $(if ($elev.ok -and -not $elev.elevated) { '若宿主已提升，请从有相应权限的窗口操作' } else { '停机前会检查目标进程的访问权限' })) -ForegroundColor $elevColor
 }
 
 function Invoke-RescueLaunch([string]$Cause) {
@@ -6525,6 +6565,7 @@ try {
     if (-not (Test-HostAlive $script:TargetPid $Port)) {
       Add-Step 'stop' "目标 pid=$($script:TargetPid) 未通过判活复核（R14），按已消失处理" 'warn'
     } else {
+      if (-not (Test-StopAccessGate)) { Write-Terminal 'stop-failed' 6; exit 6 }
       if ($TryCtrlC) { [void](Invoke-TryCtrlC $script:TargetPid); Start-Sleep -Seconds 2 }
       $stopMain = $(if ($script:HostKind -eq 'desktop' -and $script:MainPid) { [int]$script:MainPid } else { 0 })
       if (-not (Stop-DshInstance $script:TargetPid $GraceSec $stopMain)) { Write-Terminal 'stop-failed' 6; exit 6 }
@@ -6616,23 +6657,7 @@ try {
   if (-not $Start -and -not $Fast -and -not $DryRun) {
     [void](Test-SymlinkPrivilege)   # 先预检宿主启动的硬前提，失败原因更直白
 
-    # 权限预检：宿主若运行在更高完整性级别、而当前进程没有提升，stop 必然 Access is denied。
-    # 这一步排在进行深度验证（约 60s、要起一个临时实例）之前 —— 注定失败就别白跑。
-    $permPid = $(if ($script:HostKind -eq 'desktop' -and $script:MainPid) { [int]$script:MainPid } else { $script:TargetPid })
-    if ($permPid) {
-      $perm = Test-StopPermission $permPid
-      if (-not $perm.ok) {
-        $taskOk = Get-TaskRegistered
-        Add-Step 'elev-gate' ("宿主 pid=$permPid 运行在更高完整性级别，而当前进程 Elevated=False" +
-          " → 停机必然 Access is denied。已跳过深度验证。") 'fail'
-        Add-Step 'elev-gate' ("两条出路：① 在**管理员**窗口里重跑 dsh-restart；" +
-          "② 用 dsh-restart -ViaTask 让计划任务以完整令牌执行（任务当前" +
-          $(if ($taskOk) { '已注册 ✓' } else { '未注册 ✗' }) + "）。") 'fail'
-        Write-Terminal 'stop-failed' 6
-        exit 6
-      }
-      Add-Step 'elev-gate' ("可尝试终止宿主 pid=$permPid（" + $perm.reason + "）") 'ok'
-    }
+    if (-not (Test-StopAccessGate -BeforeVerify)) { Write-Terminal 'stop-failed' 6; exit 6 }
 
     $script:VerifyTail = @()
     $dv = Invoke-DeepVerifyWithRetry
@@ -6655,6 +6680,7 @@ try {
       exit 10
     }
     if ($script:TargetPid) { Add-Step 'verify-gate' '-ForceUnverified：已显式承担"未验证即停机"的风险' 'warn' }
+    if (-not $Start -and -not (Test-StopAccessGate)) { Write-Terminal 'stop-failed' 6; exit 6 }
   }
 
   # ---- 3b. 存储预检（fail-closed）：workspace.json 一旦写坏，宿主下次启动整域 FAILED，

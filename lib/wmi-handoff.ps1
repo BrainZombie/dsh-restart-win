@@ -42,8 +42,14 @@ if (-not [string]::IsNullOrWhiteSpace($envJson)) {
         exit 2
     }
 }
-$startup = New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -ClientOnly -Property $startupProperties
-$methodArgs.ProcessStartupInformation = $startup
+try {
+    $startup = New-CimInstance -ClassName Win32_ProcessStartup -Namespace root/cimv2 -ClientOnly -Property $startupProperties
+    $methodArgs.ProcessStartupInformation = $startup
+} catch {
+    # No Create call was made. Only this pre-dispatch failure is safe to retry.
+    [pscustomobject]@{ returnValue = -1; processId = 0; error = $_.Exception.Message } | ConvertTo-Json -Compress
+    exit 2
+}
 
 try {
     $result = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments $methodArgs -ErrorAction Stop

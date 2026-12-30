@@ -17,6 +17,7 @@
       · test\probe-budget.ps1（预算文本与公式一致性探针）
       · test\probe-clean-env.ps1（GUI 拉起的干净环境：ELECTRON_RUN_AS_NODE 必须删除）
       · test\probe-stale-shell.ps1（冷启动残留 Electron 壳判据探针）
+      · test\probe-stop-access.ps1（终止权限预检探针）
       · test\probe-workspace-v3.ps1（v2/v3 workspace.json 启动预检探针）
 
     对每个文件检查三项：
@@ -104,6 +105,7 @@ if ($Path -and @($Path).Count -gt 0) {
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-budget.ps1'))
 $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-clean-env.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-stale-shell.ps1'))
+    $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-stop-access.ps1'))
     $targets.Add((Join-Path (Split-Path $scriptDir -Parent) 'test\probe-workspace-v3.ps1'))
     if ($PSCommandPath) { $targets.Add($PSCommandPath) }
     else { $targets.Add((Join-Path $scriptDir 'check-encoding.ps1')) }

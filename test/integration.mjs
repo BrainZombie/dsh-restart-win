@@ -601,15 +601,24 @@ if (PLATFORM === 'win32') {
 }
 testUnless(
     PLATFORM === 'win32' && pwshForWmi !== null && existsSync(pwshForWmi.path),
-    'integration: WMI handoff starts a detached engine with cwd and env',
+    'integration: WMI handoff preserves effective admin rights, cwd and env',
     'windows + real PowerShell required',
     async () => {
         const dir = tempDir('wmi-handoff');
         const script = join(dir, 'fake-engine.ps1');
+        const checkAdmin = '([Security.Principal.WindowsPrincipal]::new([Security.Principal.WindowsIdentity]::GetCurrent())).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)';
+        const caller = spawnSync(pwshForWmi.path, ['-NoLogo', '-NoProfile', '-NonInteractive', '-Command', checkAdmin],
+            { encoding: 'utf8', windowsHide: true, timeout: 15000 });
+        assert.equal(caller.status, 0, 'caller privilege check failed');
+        const admin = caller.stdout.trim();
+        assert.match(admin, /^(True|False)$/);
         writeFileSync(script, [
             'param([string]$LaunchRecord)',
             '$marker = Join-Path (Split-Path -Path $LaunchRecord -Parent) "wmi-marker.txt"',
-            'Set-Content -LiteralPath $marker -Value ("ok|" + $LaunchRecord + "|" + $env:DSH_RESTART_INJECT_HOST_ENV) -Encoding UTF8',
+            '$admin = ' + checkAdmin,
+            '$value = "ok|" + $LaunchRecord + "|" + $env:DSH_RESTART_INJECT_HOST_ENV + "|" + $admin + "|" + [Environment]::CurrentDirectory',
+            'Set-Content -LiteralPath ($marker + ".tmp") -Value $value -Encoding UTF8',
+            'Move-Item -LiteralPath ($marker + ".tmp") -Destination $marker',
             '',
         ].join('\n'));
         const runId = newRunId();
@@ -630,7 +639,7 @@ testUnless(
         const marker = join(dir, 'wmi-marker.txt');
         assert.ok(await waitFor(() => existsSync(marker), 20000), 'the WMI-created engine must run and write its marker');
         const text = readFileSync(marker, 'utf8').replace(/^\uFEFF/, '').trim();
-        assert.equal(text, `ok|${launchFile}|0`);
+        assert.equal(text, `ok|${launchFile}|0|${admin}|${dir}`);
     },
 );
 

@@ -18,6 +18,7 @@
  */
 import assert from 'node:assert/strict';
 import { execFileSync, spawnSync } from 'node:child_process';
+import { EventEmitter } from 'node:events';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
@@ -570,6 +571,77 @@ test('detached: launch prefers WMI and does not fall back to explorer/VBS', asyn
         assert.equal(outcome.enginePid, 4321);
         assert.equal(outcome.error, null);
         assert.equal(isFile(join(dir, `${runId}.handoff.vbs`)), false, 'no explorer/VBS fallback should be written');
+    } finally {
+        if (previous === undefined) delete process.env.DSH_RESTART_HANDOFF;
+        else process.env.DSH_RESTART_HANDOFF = previous;
+    }
+});
+
+test('detached: only an explicit WMI non-creation allows fallback', async () => {
+    const run = (stdout, code) => spawnWmiHandoff({ execPath: 'fake.exe' }, 'fake', {
+        execFile: (_file, _args, _options, done) => done(code ? { code } : null, stdout, ''),
+    });
+    assert.equal((await run('{"returnValue":2,"processId":0}', 1)).canFallback, true);
+    assert.equal((await run('{"returnValue":-1,"processId":0}', 2)).canFallback, true);
+    assert.equal((await run('', 'ENOENT')).canFallback, true);
+    assert.equal((await run('', 'ETIMEDOUT')).canFallback, false);
+    assert.equal((await run('{"returnValue":-1,"processId":0}', 1)).canFallback, false);
+    assert.equal((await run('{"returnValue":0,"processId":0}')).canFallback, false);
+    assert.equal((await run('invalid JSON')).canFallback, false);
+});
+
+test('detached: uncertain handoffs never start another engine and late results win', async () => {
+    const previous = process.env.DSH_RESTART_HANDOFF;
+    delete process.env.DSH_RESTART_HANDOFF;
+    try {
+        for (const mode of ['known', 'unknown', 'early-record', 'shell-timeout', 'shell-failed']) {
+            const run = { stateDir: tempDir(mode), runId: '20261228-000002-abcdef' };
+            const files = runFilePaths(run.stateDir, run.runId);
+            mkdirSync(files.dir, { recursive: true });
+            writeJsonAtomic(files.pendingFile, { action: 'restart', startedAt: new Date().toISOString() });
+            const request = parseLaunchRequest({
+                delayMs: 0, runId: run.runId, runDir: files.dir, execPath: 'fake.exe', args: ['-Json'],
+            });
+            const attempts = [];
+            const outcome = await launch(request, {
+                platform: 'win32',
+                spawnWmiHandoff: async () => {
+                    if (mode === 'known') return { ok: true, processId: 111, error: null };
+                    if (mode === 'early-record') {
+                        writeJsonAtomic(files.launchFile, { phase: 'engine-running', via: 'handoff', enginePid: 111 });
+                    }
+                    return { ok: false, processId: null, canFallback: mode.startsWith('shell-'), error: 'test' };
+                },
+                waitForEngineRecord: async () => false,
+                spawn: (file) => {
+                    attempts.push(file);
+                    const child = new EventEmitter();
+                    child.unref = () => {};
+                    queueMicrotask(() => {
+                        if (mode === 'shell-failed' && file === 'explorer.exe') child.emit('error', new Error('not found'));
+                        else {
+                            child.emit('spawn');
+                            queueMicrotask(() => child.emit('close', 0));
+                        }
+                    });
+                    return child;
+                },
+            });
+            if (mode === 'shell-failed') {
+                assert.deepEqual(attempts, ['explorer.exe', 'fake.exe']);
+                assert.equal(outcome.exitCode, 0);
+                continue;
+            }
+            assert.deepEqual(attempts, mode === 'shell-timeout' ? ['explorer.exe'] : []);
+            const current = readRunState(run, { isAlive: pid => pid === 111 });
+            if (mode === 'known' || mode === 'early-record') assert.equal(current.state, 'running');
+            else {
+                assert.equal(current.state, 'failed');
+                assert.match(current.error, /unconfirmed/);
+            }
+            writeJsonAtomic(files.resultFile, { ok: true, exitCode: 0, result: 'restarted-ok', steps: [] });
+            assert.equal(readRunState(run).state, 'ok');
+        }
     } finally {
         if (previous === undefined) delete process.env.DSH_RESTART_HANDOFF;
         else process.env.DSH_RESTART_HANDOFF = previous;

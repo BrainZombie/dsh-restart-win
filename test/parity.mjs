@@ -725,7 +725,7 @@ PROBES['F-15'] = [
     eng(/Wait-PortFree \$Port \$PortFreeSec/, { count: 2 }),
 ];
 PROBES['F-16'] = [eng(/\$dumpOk = \$null/), eng(/\$dumpOk = \$false/), eng(/\$dumpOk = \$true/), eng(/if \(\$dumpOk -eq \$false\)/)];
-PROBES['F-17'] = [eng(/Test-StopPermission \$permPid/), eng(/Test-StopPermission \$permPid[\s\S]*Invoke-DeepVerifyWithRetry/, { note: 'elevation gate before the 60s deep verification (desktop: main pid)' })];
+PROBES['F-17'] = [eng(/Test-StopPermission \$permPid/), eng(/Test-StopAccessGate -BeforeVerify[\s\S]{0,160}Invoke-DeepVerifyWithRetry/, { note: 'stop access gate before deep verification (desktop: main pid)' })];
 PROBES['F-18'] = [
     { file: ENGINE, inFunction: 'Test-DeepVerify', has: /找不到 dsh 本体（lib\/bin\.js）.*fail-closed/ },
     { file: ENGINE, inFunction: 'Test-DeepVerify', has: /reason = 'dsh-entry-missing'; retryable = \$false/ },
@@ -797,7 +797,7 @@ PROBES['X-16'] = [eng(/Write-Terminal 'config-invalid' 3; exit 3/)];
 PROBES['X-17'] = [eng(/Write-Terminal 'verify-only-failed' 4/)];
 PROBES['X-18'] = [eng(/Write-Terminal 'verify-failed' 4/)];
 PROBES['X-19'] = [eng(/Write-Terminal 'gate-blocked' 5/g, { count: 2 })];
-PROBES['X-20'] = [eng(/Write-Terminal 'stop-failed' 6/g, { count: 5 })];
+PROBES['X-20'] = [eng(/Write-Terminal 'stop-failed' 6/g, { count: 7 })];
 PROBES['X-21'] = [eng(/Write-Terminal 'port-busy' 7/g, { count: 2 })];
 PROBES['X-22'] = [
     eng(/Write-Terminal \('ready-failed:' \+ \$ready\.reason\) 8/),
@@ -898,7 +898,14 @@ PROBES['G-01'] = [{ file: ENGINE, inFunction: 'Enter-RestartLock', has: /WaitOne
 PROBES['G-02'] = [{ file: ENGINE, inFunction: 'Get-Ps7RuntimeStatus', has: /PSVersion\.Major -ge 7/ }, { file: ENGINE, inFunction: 'Get-Ps7RuntimeStatus', has: /Start-Process -Environment|hasEnvironment/ }];
 PROBES['G-03'] = [eng(/Add-Step 'symlink-preflight'/), eng(/开发者模式/), eng(/管理员/)];
 PROBES['G-04'] = [{ file: ENGINE, inFunction: 'Test-SymlinkPrivilege', has: /\$ok = \$true/, note: 'a failing probe must not block; the deep verification gives the real verdict' }];
-PROBES['G-05'] = [eng(/CanQueryTargetToken/), eng(/已跳过深度验证/)];
+PROBES['G-05'] = [
+    eng(/OpenProcess\(PROCESS_TERMINATE, false, pid\)/),
+    eng(/Get-TargetElevation \$Pid_/),
+    eng(/\$targetElevation -gt 0/),
+    eng(/已跳过深度验证/),
+    eng(/if \(-not \(Test-StopAccessGate\)\)[^\n]+stop-failed[^\n]+\n\s+if \(\$TryCtrlC\)/),
+    eng(/if \(-not \$Start -and -not \(Test-StopAccessGate\)\)[^\n]+stop-failed/),
+];
 PROBES['G-06'] = [eng(/if \(\$script:TargetPid -and -not \$ForceUnverified\) \{/)];
 PROBES['G-07'] = [{ file: ENGINE, inFunction: 'Test-LaunchPrereq', has: /cmd\(\\\.exe\)\?\|powershell\(\\\.exe\)\?\|pwsh\(\\\.exe\)\?/ }];
 PROBES['G-08'] = [{ file: ENGINE, inFunction: 'Test-LaunchPrereq', has: /package\.json/ }, { file: ENGINE, inFunction: 'Test-LaunchPrereq', has: /localScript/ }];
@@ -1173,7 +1180,7 @@ PROBES['ST-09'] = [eng(/marker\s+= \$\(try \{ Get-Content \(Join-Path \$DshHome 
 PROBES['ST-10'] = [eng(/DSH_HOME\s+:/), eng(/状态目录\s+:/), eng(/目标\s+:/), eng(/HTTP\s+:/), eng(/访问地址\s+:/), eng(/进程发现\s+:/), eng(/启动档案\s+:/), eng(/最近一次重启/)];
 PROBES['ST-11'] = [{ file: ENGINE, inFunction: 'Show-Status', has: /\/Query \/TN \$TaskName/ }, { file: ENGINE, inFunction: 'Show-Status', has: /Where-Object \{ \$_ -isnot \[System\.Management\.Automation\.ErrorRecord\] \}/, note: 'schtasks stderr must not abort -Status on 5.1' }, { file: ENGINE, inFunction: 'Show-Status', lacks: /'DSH Restart'/ }];
 PROBES['ST-12'] = [{ file: ENGINE, inFunction: 'Show-Status', has: /profiles\\\$Profile\\node_modules\\dsh-smart-restart/ }, { file: ENGINE, inFunction: 'Show-Status', lacks: /profiles\\web\\/ }];
-PROBES['ST-13'] = [eng(/已提升（Full）/), eng(/未提升（Default）/), eng(/'未知'/)];
+PROBES['ST-13'] = [eng(/已提升（Full）/), eng(/未提升（Limited）/), eng(/已提升（Default）/), eng(/未提升（Default）/), eng(/'未知'/)];
 PROBES['ST-14'] = [eng(/\$script:Extra\['status'\]/)];
 for (const key of ['version', 'dshHome', 'stateDir', 'profile', 'port', 'url', 'launchUrl', 'launchUrlState', 'launchUrlDetail', 'http', 'serving', 'cimOk', 'instances', 'nodeChildren', 'bootRecord', 'lastRestart', 'marker']) {
     PROBES['ST-14'].push({ file: ENGINE, inFunction: 'Show-Status', has: new RegExp(`^\\s+${key}\\s+=`, 'm'), note: `status.${key} is preserved verbatim` });

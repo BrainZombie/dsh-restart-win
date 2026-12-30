@@ -724,6 +724,10 @@ waker 自己的配置（`enabled` / `delaySec` / `maxAgeHours` / `prompt`）见�
 
 ## 13. 故障排查
 
+**Windows 重启提示拒绝访问。** 分离引擎优先通过 WMI 保留调用方权限。回退到资源管理器时，执行权限可能降低。从 0.6.17 起，`elev-gate` 核对引擎和宿主的提升状态，对 Web 宿主或 Desktop 主进程申请 `PROCESS_TERMINATE` 后立即关闭句柄。如果引擎未提升而宿主已提升，或 Windows 明确拒绝访问，重启会在深度验证前中止。探测结果不确定时会提示警告。预检只覆盖目标主进程，后续子进程拒绝退出时还要核对失败的 PID。
+
+如果交接状态为 `unconfirmed`，请先查看原运行记录的最终结果。仅在确认已注册任务指向预期实例、且确实需要完整重启时显式使用 `-ViaTask`。任务按注册时的参数执行，分发成功后仍需核对重启结果。
+
 先看四个地方：工具返回的 `error`（或 CLI 的 stderr）、`<stateDir>\activity.json`（**有没有人在干活**）、`<stateDir>\dsh-restart.log` 的最后一行、`<stateDir>\restart-history.jsonl` 的最后一条。
 
 **「点了重启，命令行一动不动，好像没反应」。** 先读 `activity.json`：
@@ -753,7 +757,7 @@ CLI 直接跑（`dsh-restart-win -Start`）时每一行阶段输出都会实时�
 | 3 `config-invalid` | `--dump-config` 组合校验失败 | 按日志里那条失败原因修 profile；权限类报错不算配置错误，不会走到这里 |
 | 4 `verify-failed` / `verify-only-failed` | 隔离实例起不来 | 看保留的 `dsh-verify.*` 目录里的日志；常见原因是 `node_modules` 缺失或符号链接权限 |
 | 5 `gate-blocked` | 有未完成的配置事务或锁文件 | 先处理 `*.transaction` / `RECOVERY_REQUIRED*`；日志里会提示残留锁的回收命令 |
-| 6 `stop-failed` | 权限不足，或进程没被杀掉 | 看日志里的 `Access is denied` 段与两条出路；必要时用同用户或提权终端 |
+| 6 `stop-failed` | 权限不足，或进程未退出 | 查看 `elev-gate` 和失败的 PID，在有权停止该实例的终端重试 |
 | 7 `port-busy` | 旧实例停了但端口仍被占用 | 找占用者（`netstat -ano -p TCP`），确认后手动清理 |
 | 8 `ready-failed:timeout` | 新宿主在预算内没就绪 | 调大 `readySec`；看 `host.<hostKind>.err.log`（web 宿主上是 `host.web.err.log`） |
 | 8 `ready-failed:exited` | 新宿主起来又立刻退出 | 看 `host.<hostKind>.err.log` / `.out.log` 尾部；多为启动命令或 profile 问题 |

@@ -133,6 +133,10 @@ jobs:
         shell: pwsh
         run: npm test
 
+      - name: Stop permission preflight
+        shell: pwsh
+        run: pwsh -NoProfile -File test/probe-stop-access.ps1
+
       # Every row of docs/parity-matrix.md must still resolve to an existing
       # implementation symbol and an evidence entry. A missing file is a real
       # failure, not a skipped check.
