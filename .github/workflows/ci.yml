@@ -40,8 +40,8 @@ jobs:
         with:
           node-version: ${{ matrix.node }}
 
-      # No dependency install step on purpose: the package has no runtime or dev
-      # dependencies. If one is ever added, this job must grow `npm ci`.
+      - name: Install pinned lockfile readers
+        run: npm ci --ignore-scripts --no-audit --no-fund
       - name: Syntax check every JavaScript file
         shell: bash
         run: |
@@ -74,6 +74,13 @@ jobs:
         run: |
           pwsh -NoProfile -Command '$PSVersionTable.PSVersion.ToString() + " | " + $PSVersionTable.PSEdition'
           powershell.exe -NoProfile -Command '$PSVersionTable.PSVersion.ToString() + " | " + $PSVersionTable.PSEdition'
+
+      - name: Install pinned lockfile readers
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Isolated plugin install and recovery
+        shell: pwsh
+        run: pwsh -NoProfile -File test/probe-install-lock.ps1
 
       # BOM + LF + Parser::ParseFile for the engine and this checker, under both
       # engines. This is the check the repository has always relied on; CI runs

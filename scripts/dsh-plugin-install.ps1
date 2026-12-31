@@ -2,7 +2,7 @@
 <#
 .SYNOPSIS
   dsh-restart-win 的插件安装通道：装一个插件而不把宿主弄坏。
-  名字就叫安装，因为它主要干的就是安装/升级/移除；修复（重建共享投影、查遮蔽）是其中的单项开关。
+  用于安装和升级插件。重建共享投影、查遮蔽是独立入口。
 
 .DESCRIPTION
   为什么需要它（2026-11 本机实测过三次同族事故）：
@@ -13,9 +13,9 @@
     * 第三方插件把 `@deepseek-ai/*` 当普通依赖提升进 profile，**遮蔽** App 自带的同名包，
       settings 服务永远不注册，界面只剩「Web RPC failed」。
 
-  固定顺序（每一步都可单独跑，也可整条链跑）：
-    闸门（会话空窗）→ 快照 → 停机 → pnpm add → 落盘检查 → 查遮蔽 → 拉起 → 健康校验
-    任一步失败即回滚快照并拉起，把 Profile 拉回原状。
+  安装流程
+    空窗闸门 → 锁预检 → 备份工具 → 停机并复查 → 快照和安全修复 → pnpm add → 核验 → 拉起和健康检查
+    安装失败后尝试冻结恢复。写入者或恢复结果不明时保留现场，不自动启动。
 
   所有路径都在运行时解析（`dsh-restart-win -Status -Json` 给出 exe / profile / node / pnpm），
   不接受任何一条写死的安装路径；解析失败就明确报错，不猜。
@@ -52,11 +52,11 @@ param(
   [int]$WaitQuietSec = 180,
   [switch]$Force,
 
-  # 宿主由调用方（agent 的 install_plugin 工具）负责停机与拉起：
+  # 由外部维护者负责停机与拉起。install_plugin 工具默认用 -Detach。
   #   - 不做会话空窗闸门（调用方已停宿主，不存在「会话还在跑」）；
   #   - 不再 & engine -Stop / -Start（宿主要已经停了，-Stop 会失败退出）；
   #   - 不写续跑通知（`-Detach` 默认要写，这里由调用方决定）。
-  # 健康校验仍照做：只读端口探测，宿主没起来就报 unhealthy，不当成功。
+  # 确认停机后只验落盘，健康校验随启动交给调用方，报告 healthy=null。
   [Parameter(ParameterSetName = 'Install')]
   [switch]$OnDemand,
 
@@ -91,7 +91,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version 2.0
 
-$script:Stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
+$script:Stamp = (Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + $PID
 $script:LastProbe = ''
 
 # ---------------------------------------------------------------- 解析（不写死任何安装路径）
@@ -160,7 +160,8 @@ function Invoke-EngineJson {
     Write-Verbose ('invoke: ' + $pwshExe + ' ' + $line)
     # 不用 `& $pwsh --flag` 直接拼数组：PowerShell 会把 -Json/-Status 当成**本进程**的参数绑定
     # （参数名撞车时直接绑错或报错），必须交给一个独立的命令行。
-    $proc = Start-Process -FilePath $pwshExe -ArgumentList $line -PassThru -WindowStyle Hidden -Wait
+    $window = if ($env:OS -eq 'Windows_NT') { @{ WindowStyle = 'Hidden' } } else { @{ NoNewWindow = $true } }
+    $proc = Start-Process -FilePath $pwshExe -ArgumentList $line -PassThru @window -Wait
     $lost = -not (Test-Path -LiteralPath $tmp)
     if ($lost) { $script:LastProbe = ('exit=' + $proc.ExitCode + ' file=' + $tmp + ' line=' + $line) ; return $null }
     $raw = Get-Content -LiteralPath $tmp -Raw -Encoding UTF8
@@ -200,6 +201,7 @@ function Get-DshFacts {
   #>
   $probeArgs = @('-Status')
   if ($Profile) { $probeArgs += @('-Profile', $Profile) }
+  if ($Profile -eq 'web') { $probeArgs += @('-HostKind', 'web') }
   if ($DshHome) { $probeArgs += @('-DshHome', (Resolve-FullPath ([string]$DshHome))) }
   if ($stateDir) { $probeArgs += @('-StateDir', (Resolve-FullPath ([string]$stateDir))) }
   $st = Invoke-EngineJson -EngineArgs $probeArgs
@@ -209,6 +211,10 @@ function Get-DshFacts {
   if ($st.PSObject.Properties['status'] -and $st.status) { $rich = $st.status }
   $probeProfile = [string](Get-Field $rich 'profile' '')
   $probeHome = [string](Get-Field $rich 'dshHome' '')
+  if (($Profile -and $probeProfile -and $Profile -ne $probeProfile) -or
+      ($DshHome -and $probeHome -and (Resolve-FullPath $DshHome) -ne (Resolve-FullPath $probeHome))) {
+    throw '引擎报告的 profile 或 DSH_HOME 与指定目标不同'
+  }
   $facts = [ordered]@{
     hostKind     = [string](Get-Field $rich 'hostKind' '')
     profile      = $(if ($Profile) { $Profile } elseif ($probeProfile) { $probeProfile } else { 'desktop' })
@@ -296,6 +302,8 @@ function Get-DshFacts {
   return [pscustomobject]$facts
 }
 
+if ($Profile -and ($Profile -in '.', '..' -or $Profile -match '[\\/:*?"<>|]')) { throw 'Profile 必须是单个目录名' }
+if ($Spec -match '^[-\s]|[\r\n"]') { throw '无效的插件 spec' }
 $engineCandidate = if ($Engine) { $Engine } else { Resolve-Engine }
 $script:Engine = Resolve-FullPath ([string]$engineCandidate)
 if (-not (Test-Path -LiteralPath $script:Engine)) { throw ('引擎脚本不存在：' + $script:Engine) }
@@ -304,14 +312,24 @@ $stateDir = Resolve-FullPath ([string]$stateDirCandidate)
 $Facts = [pscustomobject](Get-DshFacts)
 $profileDir = $Facts.profileDir
 $dshHome = $Facts.dshHome
-$nodeExe = $Facts.nodeExe
-$pnpmMjs = $Facts.pnpm
+$nodeExe = Resolve-FullPath $Facts.nodeExe
+$pnpmMjs = Resolve-FullPath $Facts.pnpm
+$script:LockHelper = Join-Path $PSScriptRoot 'profile-lock.mjs'
 $engineCtxParams = @{
   Profile  = [string]$Facts.profile
   DshHome  = (Resolve-FullPath ([string]$dshHome))
   StateDir = (Resolve-FullPath ([string]$stateDir))
 }
 $engineCtxArgs = @('-Profile', [string]($engineCtxParams['Profile']), '-DshHome', [string]($engineCtxParams['DshHome']), '-StateDir', [string]($engineCtxParams['StateDir']))
+# Automatic host detection may change once Desktop or web is no longer running.
+if ($Facts.hostKind -in 'web','desktop') {
+  $engineCtxParams.HostKind = $Facts.hostKind
+  $engineCtxArgs += @('-HostKind', $Facts.hostKind)
+  if ($Facts.hostKind -eq 'web' -and [int]$Facts.resolvedPort -gt 0) {
+    $engineCtxParams.Port = [int]$Facts.resolvedPort
+    $engineCtxArgs += @('-Port', [string]$Facts.resolvedPort)
+  }
+}
 $logPath = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).log"
 # -Report 是调用方（install_plugin / 自动化）指定的结果路径：它拿不到子进程的 stamp，
 # 只能按这个路径去读。默认名只在没人指定时用。
@@ -426,10 +444,11 @@ function Set-BundleEntry([string]$Pkg) {
   New-Item -ItemType Directory -Path $backupRoot -Force | Out-Null
   Copy-Item -LiteralPath $pjPath -Destination (Join-Path $backupRoot 'package.json') -Force
 
-  $m = [regex]::Match($raw, '"bundles"\s*:\s*\[')
+  $m = [regex]::Match($raw, '"bundles"\s*:\s*\[(?:\s*"(?:\\.|[^"\\])*"\s*,?)*\s*\]')
   if (-not $m.Success) { return 'no-array' }
-  $at = $m.Index + $m.Length
-  $next = $raw.Substring(0, $at) + "`n      `"$Pkg`"," + $raw.Substring($at)
+  $at = $raw.Substring(0, $m.Index + $m.Length - 1).TrimEnd().Length
+  $comma = if ($bundles.Count -gt 0) { ',' } else { '' }
+  $next = $raw.Substring(0, $at) + "$comma`n      `"$Pkg`"" + $raw.Substring($at)
 
   $ok = $false
   try {
@@ -494,7 +513,7 @@ function Show-Census {
 function Wait-InstallWindow {
   $deadline = (Get-Date).AddSeconds($WaitQuietSec)
   while ($true) {
-    $rows = Get-SessionCensus
+    $rows = @(Get-SessionCensus)
     $others = @($rows | Where-Object { $_.busy -and -not $_.self })
     if ($others.Count -eq 0) {
       Write-Log "闸门通过：除自身外没有会话在写（quiet=${QuietSec}s）"
@@ -600,18 +619,130 @@ function Test-HostHealthy {
   return $false
 }
 
-function Restore-Snapshot {
-  foreach ($f in @('package.json', 'pnpm-lock.yaml')) {
-    $snap = Join-Path $snapDir $f
-    if (Test-Path -LiteralPath $snap) { Copy-Item -LiteralPath $snap -Destination (Join-Path $profileDir $f) -Force }
+# Keep the guard and recovery engine outside the tree pnpm may relink, even on a self-upgrade.
+function Save-RecoveryEngine {
+  $root = (Resolve-FullPath $profileDir).TrimEnd('\', '/') + [IO.Path]::DirectorySeparatorChar
+  if (-not $script:Engine.StartsWith($root, [StringComparison]::OrdinalIgnoreCase)) { return }
+  $src = Split-Path -Parent (Split-Path -Parent $script:Engine)
+  $dst = Join-Path $snapDir '.engine'
+  $engineFile = 'scripts/' + (Split-Path -Leaf $script:Engine)
+  foreach ($rel in @($engineFile,'scripts/dsh-ctrlc-sender.ps1','lib/desktop-verify.mjs','package.json')) {
+    $source = Join-Path $src $rel
+    $target = Join-Path $dst $rel
+    if (-not (Test-Path -LiteralPath $source -PathType Leaf)) { continue }
+    [void][IO.Directory]::CreateDirectory((Split-Path -Parent $target))
+    [IO.File]::Copy($source, $target, $false)
   }
-  Push-Location -LiteralPath $profileDir
+  $saved = Join-Path $dst $engineFile
+  if ((Get-FileHash -LiteralPath $saved).Hash -ne (Get-FileHash -LiteralPath $script:Engine).Hash) { throw '备份引擎不一致' }
+  $script:Engine = $saved
+}
+
+function Invoke-ProfileLock([string]$Phase, [switch]$AfterStart) {
+  # Only the guard's structured output is reportable. Never forward a raw lock or a registry error.
+  $body = $null
   try {
-    $out = & $nodeExe $pnpmMjs install --prod --frozen-lockfile 2>&1
-    foreach ($line in $out) { Write-Log ('  ' + [string]$line) }
-    return ($LASTEXITCODE -eq 0)
+    $extra = @()
+    if ($AfterStart) { $extra += 'after-start' }
+    if ($Phase -eq 'seal' -and $Bundle) { $extra += 'bundle' }
+    $raw = & $nodeExe $script:LockHelper $Phase $profileDir $snapDir $Spec $pnpmMjs @extra 2>$null
+    $code = $LASTEXITCODE
+    $body = ($raw -join '') | ConvertFrom-Json -ErrorAction Stop
+    if ($body.phase -ne $Phase -or $body.ok -isnot [bool] -or ($body.ok -and $code -ne 0)) { $body = $null }
+  } catch { $body = $null }
+  if ($null -eq $body) {
+    $body = [pscustomobject]@{ ok=$false; phase=$Phase; issues=@(@{code='guard-unavailable'}); repairs=@(); checked=0 }
   }
-  finally { Pop-Location }
+  return $body
+}
+
+function Confirm-ProfileLock([string]$Phase, [switch]$AfterStart) {
+  $answer = Invoke-ProfileLock $Phase -AfterStart:$AfterStart
+  $lockChecks[$Phase] = $answer
+  $steps.Add([pscustomobject]@{step="lock-$Phase"; code=$(if ($answer.ok) {0} else {1})})
+  if (-not $answer.ok) {
+    $why = @($answer.issues | ForEach-Object { $_.code } | Select-Object -Unique -First 5) -join ', '
+    throw "pnpm 锁检查失败 ($Phase) $why"
+  }
+}
+
+function Assert-HostStopped {
+  $probe = Invoke-EngineJson -EngineArgs (@('-Status') + $engineCtxArgs)
+  if (-not $probe) { throw '无法确认宿主已停机' }
+  $status = Get-Field $probe 'status' $probe
+  if ((Get-Field $status 'profile') -ne $Facts.profile -or (Get-Field $status 'hostKind') -ne $Facts.hostKind -or
+      (Resolve-FullPath (Get-Field $status 'dshHome')) -ne (Resolve-FullPath $dshHome) -or
+      ($engineCtxParams.ContainsKey('Port') -and (Get-Field $status 'resolvedPort') -ne $engineCtxParams.Port)) {
+    throw '停机复检时宿主身份与原目标不符'
+  }
+  if (-not $status.PSObject.Properties['instances'] -or (Get-Field $status 'serving' $false) -or
+      @(Get-Field $status 'instances' @()).Count -gt 0 -or (Get-Field $status 'cimOk' $true) -eq $false) {
+    throw '目标宿主可能仍在运行，禁止修改依赖'
+  }
+}
+
+function Invoke-InstallPnpm([string]$Label, [string[]]$Arguments, [int]$LimitSec) {
+  $prefix = Join-Path $stateDir ("dsh-plugin-install-$($script:Stamp).$Label")
+  $line = (@($pnpmMjs) + $Arguments | ForEach-Object { ConvertTo-CmdLineArg ([string]$_) }) -join ' '
+  $window = if ($env:OS -eq 'Windows_NT') { @{ WindowStyle = 'Hidden' } } else { @{ NoNewWindow = $true } }
+  $process = Start-Process -FilePath $nodeExe -ArgumentList $line -WorkingDirectory $profileDir -PassThru @window -RedirectStandardOutput "$prefix.out.log" -RedirectStandardError "$prefix.err.log"
+  $script:WriterActive = $true
+  try {
+    # Windows PowerShell 5.1 can drop ExitCode unless the process handle is
+    # retained before WaitForExit. A missing exit code is never a success.
+    [void]$process.Handle
+    $waitMs = [Math]::Max(1, [Math]::Min(2147483, $LimitSec)) * 1000
+    if ($process.WaitForExit($waitMs)) {
+      $script:WriterActive = $false
+      if ($null -eq $process.ExitCode) { throw '未取得 pnpm 的退出码' }
+      return $process.ExitCode
+    }
+    Write-Log "pnpm $Label 超时，终止进程树，退出码记 124"
+    try { $process.Kill($true) }
+    catch {
+      # Windows PowerShell 5.1 has no Kill(entireProcessTree).
+      if (-not $process.HasExited) {
+        $taskkill = Join-Path ([Environment]::SystemDirectory) 'taskkill.exe'
+        & $taskkill /PID $process.Id /T /F 2>&1 | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw '无法确认 pnpm 进程树已终止' }
+      }
+    }
+    if ($process.WaitForExit(10000)) { $script:WriterActive = $false }
+    return 124
+  } finally { $process.Dispose() }
+}
+
+function Restore-Snapshot([switch]$AfterStart) {
+  try {
+    if ($script:WriterActive) { throw 'pnpm 退出未确认，禁止重叠写入' }
+    Assert-HostStopped
+    Confirm-ProfileLock 'rollback' -AfterStart:$AfterStart
+    if (Get-Field $lockChecks.rollback 'fresh' $false) { throw '原来没有锁，只还原了清单和工作区，请人工核对安装树' }
+    $code = Invoke-InstallPnpm 'restore' @('install','--frozen-lockfile') $PnpmTimeoutSec
+    $steps.Add([pscustomobject]@{step='pnpm-restore'; code=$code})
+    if ($code -ne 0) { throw "pnpm 恢复失败，退出码 $code" }
+    Confirm-ProfileLock 'restored'
+    return $true
+  } catch {
+    Write-Log ('快照恢复未完成：' + $_.Exception.Message)
+    return $false
+  }
+}
+
+function Start-InstalledHost {
+  if (-not $OnDemand) {
+    Write-Log '拉起宿主'
+    try {
+      & $script:Engine -Start @engineCtxParams | Out-Null
+      $code = $LASTEXITCODE
+      $steps.Add([pscustomobject]@{step='start'; code=$code})
+      if ($code -ne 0) { throw "引擎启动失败，退出码 $code" }
+      return (Test-HostHealthy)
+    } catch {
+      Write-Log ('启动或健康检查失败：' + $_.Exception.Message)
+      return $false
+    }
+  }
 }
 
 <#
@@ -666,7 +797,7 @@ Write-Host ("  pnpm={0}" -f $pnpmMjs)
 if ($Facts.appRoot) { Write-Host ("  appRoot={0}" -f $Facts.appRoot) }
 
 # dsh-config：把探测到的机器事实落盘（引擎的 Resolve-DesktopAppPath 优先读它）。可选、失败不阻塞。
-Set-MachineConfig -Facts $Facts
+if ($Confirm -and ($RepairScope -or $CheckShadowed)) { Set-MachineConfig -Facts $Facts }
 
 # ---------------------------------------------------------------- 只读/单项模式
 
@@ -752,10 +883,15 @@ if ($RepairScope -or $CheckShadowed) {
 
 if (-not $Spec) { throw '需要 -Spec（或只用 -CensusOnly / -RepairScope / -CheckShadowed）' }
 
+$saveExact = $Spec -match '^(?:@[^/]+/)?[^@/]+@\d+\.\d+\.\d+(?:[-+][a-zA-Z0-9.+-]+)?$'
+if ($WhatIfPlan -or ($Detach -and $Confirm)) {
+  $inspection = Invoke-ProfileLock 'inspect'
+  Write-Host ("pnpm 锁预检  ok={0}  issues={1}  repairs={2}" -f $inspection.ok, (@($inspection.issues | ForEach-Object { $_.code }) -join ','), ($inspection.repairs -join ','))
+}
 if ($WhatIfPlan) {
   Write-Host '计划（不执行）：'
   Write-Host "  0) 会话空窗闸门：quiet=${QuietSec}s，最多等 ${WaitQuietSec}s（超时中止，什么都不碰）"
-  Write-Host "  1) 快照 package.json + pnpm-lock.yaml → $snapDir"
+  Write-Host "  1) 复核 profile 和 pnpm 锁，备份恢复工具 → $snapDir"
   Write-Host "  1b) 写续跑通知 $noticePath（停机前原子写：sessionId/reason/when/attempts=0/extra{package,resultPath,logPath}）"
   if ($OnDemand) {
     Write-Host '  2) （-OnDemand）跳过：宿主由调用方停好'
@@ -763,26 +899,29 @@ if ($WhatIfPlan) {
   else {
     Write-Host "  2) & '$script:Engine' -Stop -Profile $($Facts.profile)"
   }
-  Write-Host "  3) cd '$profileDir'; & '$nodeExe' '$pnpmMjs' add $Spec --prefer-offline"
-  Write-Host "  3b) 失败 → 还原快照 + pnpm install --prod --frozen-lockfile"
-  Write-Host "  4) 落盘检查 $pkgName（目录 + package.json.version）"
-  $scopeArg = if ($RepairScope) { ' + -RepairSharedScope' } else { '' }
+  Write-Host '  2b) 确认已停机，保存清单、workspace、双锁和安装布局，只修复可验证的差异'
+  Write-Host "  3) cd '$profileDir'; & '$nodeExe' '$pnpmMjs' add $Spec --prefer-offline$(if ($saveExact) {' --save-exact'})"
+  Write-Host "  3b) 失败 → 还原快照 + pnpm install --frozen-lockfile，再查恢复后的锁与实际依赖"
+  Write-Host "  4) 核对目标 $pkgName 的来源与版本，复查其他直接依赖、双锁和实装"
+  $scopeArg = if ($Facts.hostKind -eq 'web') { ' -DryRun（无共享投影则跳过）' } else { '' }
   Write-Host ("  5) & '{0}' -CheckShadowed{1}" -f $script:Engine, $scopeArg)
   if ($Bundle) { Write-Host "  5b) 把 $pkgName 挂进 dsh.profile.bundles（校验不过就还原）" }
-  if ($OnDemand) { Write-Host '  6) （-OnDemand）跳过拉起，只做健康探测' }
+  if ($OnDemand) { Write-Host '  6) （-OnDemand）跳过拉起，健康检查由调用方负责' }
   else { Write-Host "  6) & '$script:Engine' -Start -Profile $($Facts.profile)，然后健康校验（先取 web-auth-url.txt 的 port，退回 -Status 的 resolvedPort，${HealthSec}s）；不健康 → 回滚再起" }
   Write-Host "  7) 写结果 $resultPath"
   if ($Report) {
     $planPayload = [ordered]@{
+        ok = $inspection.ok; lock = $inspection; saveExact = $saveExact
         mode = 'plan'; spec = $Spec; package = $pkgName; profile = $Facts.profile; hostKind = $Facts.hostKind
         dshHome = $dshHome; profileDir = $profileDir; engine = $script:Engine; nodeExe = $nodeExe; pnpm = $pnpmMjs
         appRoot = $Facts.appRoot; snapshot = $snapDir; result = $resultPath; log = $logPath
         quietSec = $QuietSec; waitQuietSec = $WaitQuietSec; healthSec = $HealthSec; bundle = [bool]$Bundle
-        steps = @('gate', 'snapshot', 'notice', 'stop', 'pnpm-add', 'landed', 'check-shadowed', 'start', 'health')
+        steps = @('gate','lock-inspect','lock-stage','notice','stop','lock-prepare','pnpm-add','lock-verify','check-shadowed','lock-verify','lock-seal','start','health')
       }
     Write-Utf8FileAtomic -Path $Report -Text (($planPayload | ConvertTo-Json -Depth 5) + "`n")
     Write-Host ("报告 $Report")
   }
+  if (-not $inspection.ok) { exit 1 }
   return
 }
 
@@ -792,6 +931,15 @@ if (-not $Confirm) {
 }
 
 if ($Detach) {
+  if (-not $inspection.ok) {
+    $blocked = [ordered]@{
+      ok=$false; status='failed'; stage='lock-inspect'; spec=$Spec; lock=@{inspect=$inspection}
+      error='pnpm lock preflight failed'; installed=$false; pnpmExit=$null
+    }
+    Write-Utf8FileAtomic -Path $resultPath -Text ($blocked | ConvertTo-Json -Depth 8)
+    Write-Host "pnpm 锁预检拒绝，未启动安装。报告 $resultPath"
+    exit 1
+  }
   $outLog = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).out.log"
   $runner = Join-Path $stateDir "dsh-plugin-install-$($script:Stamp).run.cmd"
   $pwshExe = (Get-Process -Id $PID).Path
@@ -861,7 +1009,13 @@ if ($Detach) {
     Write-Host '宿主会停一次再起来，本轮对话会断 —— 需要先约一次唤醒'
   }
   else {
+    $blocked = [ordered]@{
+      ok=$false; status='failed'; stage='detach'; spec=$Spec; lock=@{inspect=$inspection}
+      error='failed to launch installer'; installed=$false; pnpmExit=$null
+    }
+    Write-Utf8FileAtomic -Path $resultPath -Text ($blocked | ConvertTo-Json -Depth 8)
     Write-Host '两种脱离方式都失败，未执行任何安装动作'
+    exit 1
   }
   return
 }
@@ -869,204 +1023,169 @@ if ($Detach) {
 # ---------------------------------------------------------------- 正式链路
 
 $steps = [System.Collections.Generic.List[object]]::new()
+$lockChecks = [ordered]@{}
 $pnpmExit = $null
 $rollbackOk = $null
-$landed = $null
-$landedFail = $false
 $health = $null
+$landed = $false
+$installed = $false
+$restoreHost = $false
+$wroteTree = $false
+$script:WriterActive = $false
 $script:HealthyPort = $null
 $script:StopTime = $null
 $startedAt = (Get-Date).ToString('o')
-
+$status = 'failed'
+$errorMessage = $null
+$stage = 'mutex'
+$mutex = $null
+$ownsMutex = $false
 try {
-  Write-Log "spec = $Spec ／ pkg = $pkgName ／ profile = $($Facts.profile) ／ session = $(if ($SessionId) { $SessionId } else { '(未指定)' })"
+  # Different profiles share the parent node_modules projection. One writer per DSH home.
+  $sha = [Security.Cryptography.SHA256]::Create()
+  try {
+    $homeKey = $dshHome.TrimEnd('\','/').ToUpperInvariant()
+    $key = [BitConverter]::ToString($sha.ComputeHash([Text.Encoding]::UTF8.GetBytes($homeKey))).Replace('-','')
+  } finally { $sha.Dispose() }
+  $mutex = [Threading.Mutex]::new($false, "Global\dsh-plugin-install-$key")
+  try { $ownsMutex = $mutex.WaitOne(0) } catch [Threading.AbandonedMutexException] { $ownsMutex = $true }
+  if (-not $ownsMutex) { throw '同一 DSH_HOME 已有安装器在运行' }
 
-  # 0) 闸门（-OnDemand：宿主已由调用方停掉，没有会话可等）
+  Write-Log "pkg = $pkgName ／ profile = $($Facts.profile)"
+  $stage = 'gate'
   if ($OnDemand) {
     Write-Log '跳过闸门（-OnDemand：调用方负责停机）'
-    $steps.Add([pscustomobject]@{ step = 'gate'; code = 0 })
   }
-  elseif (-not $Force) {
-    if (-not (Wait-InstallWindow)) {
-      Write-Log '闸门未通过，中止（未停机、未改任何文件）'
-      $steps.Add([pscustomobject]@{ step = 'gate'; code = 2 })
-      $result = [pscustomobject]@{
-        spec = $Spec; status = 'aborted'; stage = 'gate'; steps = $steps
-        startedAt = $startedAt; finishedAt = (Get-Date).ToString('o'); log = $logPath
-      }
-      Write-Utf8FileAtomic -Path $resultPath -Text (($result | ConvertTo-Json -Depth 5) + "`n")
-      Write-Log "结果 $resultPath"
-      exit 2
-    }
-    $steps.Add([pscustomobject]@{ step = 'gate'; code = 0 })
+  elseif (-not $Force -and -not (Wait-InstallWindow)) {
+    $steps.Add([pscustomobject]@{step='gate'; code=2})
+    $status = 'aborted'
+    throw '会话闸门未通过，未停机'
   }
-  else { Write-Log '跳过闸门（-Force）' }
+  $steps.Add([pscustomobject]@{step='gate'; code=0})
+  $stage = 'lock-inspect'
+  Confirm-ProfileLock 'inspect'
+  $stage = 'lock-stage'
+  Confirm-ProfileLock 'stage'
+  $script:LockHelper = Join-Path $snapDir '.runtime/profile-lock.mjs'
+  if (-not (Test-Path -LiteralPath $script:LockHelper -PathType Leaf)) { throw '缺少离线验收工具' }
+  Save-RecoveryEngine
+  Set-MachineConfig -Facts $Facts
 
-  # 1) 快照
-  Write-Log "快照 → $snapDir"
-  New-Item -ItemType Directory -Path $snapDir -Force | Out-Null
-  foreach ($snapName in @('package.json', 'pnpm-lock.yaml')) {
-    $src = Join-Path $profileDir $snapName
-    if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $snapDir $snapName) -Force }
-    else { Write-Log "  缺少 $snapName（回滚会跳过它）" }
-  }
-
-  # 1b) 续跑通知必须在停机之前写：新宿主起来后由 waker 消费，把本轮会话唤醒。
-  #     写在成功之后（旧做法）只会把通知留给下一次无关重启。
   if (-not $OnDemand) { Write-PendingNoticeSafe }
-
-  # 2) 停机（-OnDemand：调用方已经停过，这里不能重复 -Stop）
+  $stage = 'stop'
   if (-not $OnDemand) {
     Write-Log '停止宿主'
-    & $script:Engine -Stop @engineCtxParams
-    $script:StopTime = Get-Date
-    $steps.Add([pscustomobject]@{ step = 'stop'; code = $LASTEXITCODE })
+    & $script:Engine -Stop @engineCtxParams | Out-Null
+    $stopCode = $LASTEXITCODE
+    $steps.Add([pscustomobject]@{step='stop'; code=$stopCode})
+    if ($stopCode -ne 0) { throw "停止失败，退出码 $stopCode，未写入 profile" }
+    $restoreHost = $true
   }
-  else { $script:StopTime = Get-Date }
+  $script:StopTime = Get-Date
+  Assert-HostStopped
+  $stage = 'lock-prepare'
+  Confirm-ProfileLock 'prepare'
+  Write-Log "已校验停机状态下的锁和快照 $snapDir"
 
-  # 3) 安装
-  Write-Log 'pnpm add（宿主已停；--prefer-offline 优先吃本地缓存）'
-  $pnpmOut = Join-Path $stateDir ("dsh-plugin-install-$($script:Stamp).pnpm.out.log")
-  $pnpmErr = Join-Path $stateDir ("dsh-plugin-install-$($script:Stamp).pnpm.err.log")
-  $pnpmTimedOut = $false
-  Push-Location -LiteralPath $profileDir
+  $stage = 'pnpm-add'
+  $addArgs = @('add', $Spec, '--prefer-offline')
+  if ($saveExact) { $addArgs += '--save-exact' }
+  $wroteTree = $true
+  $pnpmExit = Invoke-InstallPnpm 'pnpm' $addArgs $PnpmTimeoutSec
+  $steps.Add([pscustomobject]@{step='pnpm-add'; code=$pnpmExit})
+  if ($pnpmExit -ne 0) { throw "pnpm add 退出码 $pnpmExit" }
+
+  $stage = 'lock-verify'
+  Confirm-ProfileLock 'verify'
+  $pkgName = $lockChecks.verify.package
+  if (-not $pkgName -or -not $lockChecks.verify.version) { throw '无法确认已落盘的目标包和版本' }
+  $landed = $true
+  $steps.Add([pscustomobject]@{step='landed'; code=0})
+  # Desktop's CheckShadowed can move directories. Check again after it runs.
+  $stage = 'check-shadowed'
+  $shared = Join-Path $dshHome 'profiles/node_modules/@deepseek-ai'
+  if ($Facts.hostKind -eq 'web' -and -not (Test-Path -LiteralPath $shared -PathType Container)) {
+    $steps.Add([pscustomobject]@{step='check-shadowed'; code=0; skipped='web-no-shared-scope'})
+  } else {
+    Assert-HostStopped
+    if ($Facts.hostKind -eq 'web') { & $script:Engine -CheckShadowed -DryRun @engineCtxParams | Out-Null }
+    else { & $script:Engine -CheckShadowed @engineCtxParams | Out-Null }
+    $shadowCode = $LASTEXITCODE
+    $steps.Add([pscustomobject]@{step='check-shadowed'; code=$shadowCode})
+    if ($shadowCode -ne 0) { throw "检查遮蔽失败，退出码 $shadowCode" }
+  }
+  $stage = 'lock-verify'
+  Confirm-ProfileLock 'verify'
+  if ($Bundle) {
+    $stage = 'bundles'
+    $bundleResult = Set-BundleEntry $pkgName
+    $bundled = $bundleResult -in @('added', 'already')
+    $steps.Add([pscustomobject]@{step='bundles'; code=$(if ($bundled) {0} else {1})})
+    if (-not $bundled) { throw "无法确认 bundles 挂载：$bundleResult" }
+  }
+  $stage = 'lock-seal'
+  Confirm-ProfileLock 'seal'
+  $installed = $true
+} catch {
+  $errorMessage = $_.Exception.Message
+  Write-Log ("安装中止 ($stage) " + $errorMessage)
+  if ($wroteTree) {
+    $rollbackOk = Restore-Snapshot
+    $steps.Add([pscustomobject]@{step='rollback'; code=$(if ($rollbackOk) {0} else {1})})
+    $landed = $false
+  }
+} finally {
   try {
-    # 不能用 `& $nodeExe ... 2>&1`：那条路径没有任何上限，pnpm 不退出脚本就永远停在这里，
-    # 宿主也永远起不来（finally 里的拉起根本轮不到）。
-    $pnpmProc = Start-Process -FilePath $nodeExe `
-      -ArgumentList @($pnpmMjs, 'add', $Spec, '--prefer-offline') `
-      -WorkingDirectory $profileDir -NoNewWindow -PassThru `
-      -RedirectStandardOutput $pnpmOut -RedirectStandardError $pnpmErr
-    if ($pnpmProc.WaitForExit([Math]::Max(30, $PnpmTimeoutSec) * 1000)) {
-      $pnpmExit = $pnpmProc.ExitCode
-    }
-    else {
-      try { $pnpmProc.Kill($true) } catch { }
-      $pnpmTimedOut = $true
-      $pnpmExit = 124
-      Write-Log ("pnpm 超过 {0}s 未退出，已终止（退出码记 124）" -f $PnpmTimeoutSec)
-    }
-    foreach ($line in (Get-Content -LiteralPath $pnpmOut -ErrorAction SilentlyContinue)) { Write-Log ('  ' + [string]$line) }
-    foreach ($line in (Get-Content -LiteralPath $pnpmErr -ErrorAction SilentlyContinue)) { Write-Log ('  ' + [string]$line) }
-  }
-  finally { Pop-Location }
-  # 超时不等于失败：实测这时包往往已经写好，只是进程没退。先验落盘，写好了就按成功继续，
-  # 否则回滚会把一次成功的安装撤掉。
-  if ($pnpmTimedOut -and $null -ne $pkgName) {
-    $probe = Join-Path $profileDir "node_modules\$pkgName\package.json"
-    if (Test-Path -LiteralPath $probe) {
-      Write-Log '超时但包已落盘 → 按成功继续（不执行回滚）'
-      $pnpmExit = 0
-    }
-  }
-  $steps.Add([pscustomobject]@{ step = 'pnpm-add'; code = $pnpmExit })
-
-  # 4) 失败即回滚
-  if ($pnpmExit -ne 0) {
-    Write-Log "pnpm 退出码 $pnpmExit —— 还原快照"
-    $rollbackOk = Restore-Snapshot
-    Write-Log ("回滚 " + $(if ($rollbackOk) { '成功' } else { '未完成（需手动核对 node_modules 与 lockfile）' }))
-    $steps.Add([pscustomobject]@{ step = 'rollback'; code = $(if ($rollbackOk) { 0 } else { 1 }) })
-  }
-  else {
-    if ($null -eq $pkgName) { Write-Log 'spec 是 URL/本地路径，跳过落盘检查' }
-    else {
-      $dirOk = Test-Path -LiteralPath (Join-Path $profileDir "node_modules\$pkgName")
-      $verOk = $false
-      $pkgJson = Join-Path $profileDir "node_modules\$pkgName\package.json"
-      if (Test-Path -LiteralPath $pkgJson) {
+    # Do not start a host against a tree that is still being written. Do not
+    # allow successful recovery of the OLD version to mask an install failure.
+    if ($restoreHost -and -not $script:WriterActive -and $rollbackOk -ne $false) {
+      $health = Start-InstalledHost
+      if ($installed -and -not $health) {
+        $stage = 'health'
+        $installed = $false
+        $errorMessage = '新安装启动或健康检查失败'
+        $status = 'unhealthy'
         try {
-          $j = Get-Content -LiteralPath $pkgJson -Raw | ConvertFrom-Json
-          $verOk = [bool](Get-Field $j 'version' '')
-        } catch { }
+          & $script:Engine -Stop @engineCtxParams | Out-Null
+          $stopCode = $LASTEXITCODE
+          $steps.Add([pscustomobject]@{step='stop-before-rollback'; code=$stopCode})
+          if ($stopCode -ne 0) { throw "回滚前停止失败，退出码 $stopCode" }
+          $script:StopTime = Get-Date
+          $rollbackOk = Restore-Snapshot -AfterStart
+          $landed = $false
+          if ($rollbackOk -and -not $script:WriterActive) { $health = Start-InstalledHost }
+        } catch {
+          $rollbackOk = $false
+          $errorMessage += '；' + $_.Exception.Message
+        }
+        $steps.Add([pscustomobject]@{step='rollback'; code=$(if ($rollbackOk) {0} else {1})})
       }
-      $landed = ($dirOk -and $verOk)
-      Write-Log ("落盘检查 {0}：目录={1} 版本={2}" -f $pkgName, $dirOk, $(if ($verOk) { '可读' } else { '缺失/不可读' }))
-      $steps.Add([pscustomobject]@{ step = 'landed'; code = $(if ($landed) { 0 } else { 1 }) })
-
-      if (-not $landed) {
-        Write-Log "落盘检查失败：$pkgName 不在 node_modules（pnpm 实际装出的名字与 spec 不一致）—— 还原快照"
-        $rollbackOk = Restore-Snapshot
-        Write-Log ("回滚 " + $(if ($rollbackOk) { '成功' } else { '未完成（需手动核对 node_modules 与 lockfile）' }))
-        $steps.Add([pscustomobject]@{ step = 'rollback'; code = $(if ($rollbackOk) { 0 } else { 1 }) })
-        $landedFail = $true
-      }
-      elseif ($Bundle) {
-        $bundleResult = Set-BundleEntry $pkgName
-        Write-Log "bundles 挂载：$bundleResult"
-        $steps.Add([pscustomobject]@{ step = 'bundles'; code = $(if ($bundleResult -in @('added', 'already')) { 0 } else { 1 }) })
-      }
+    }
+    if ($script:WriterActive) { $errorMessage += '；写入进程退出未确认，禁止并发恢复或拉起' }
+    if ($rollbackOk -eq $false) { $errorMessage += '；回滚未确认，未自动拉起，请核对快照和安装树' }
+    if ($installed -and ($OnDemand -or $health)) {
+      $status = 'ok'
+      $stage = 'complete'
+      Write-Log "安装已核验：$pkgName@$($lockChecks.verify.version)"
+    }
+    $result = [pscustomobject]@{
+      ok = ($status -eq 'ok'); status = $status; stage = $stage; error = $errorMessage
+      spec = $Spec; package = $pkgName; profile = $Facts.profile; hostKind = $Facts.hostKind
+      appRoot = $Facts.appRoot; onDemand = [bool]$OnDemand; sessionId = $SessionId
+      pnpmExit = $pnpmExit; landed = $landed; installed = $installed; rollbackOk = $rollbackOk
+      healthy = $health; lock = $lockChecks; steps = $steps; snapshot = $snapDir
+      startedAt = $startedAt; finishedAt = (Get-Date).ToString('o'); log = $logPath
+    }
+    Write-Utf8FileAtomic -Path $resultPath -Text ($result | ConvertTo-Json -Depth 9)
+    Write-Log "结果 $resultPath"
+  } finally {
+    if ($ownsMutex) { $mutex.ReleaseMutex() }
+    if ($mutex) { $mutex.Dispose() }
+    if ($TaskName) {
+      try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false } catch { }
     }
   }
 }
-catch {
-  Write-Log ('安装阶段异常：' + $_.Exception.Message)
-}
-finally {
-  # 5) 查遮蔽（每次安装后都查：pnpm 很容易把旧版基础包提升进 profile）
-  Write-Log '查遮蔽'
-  try { & $script:Engine -CheckShadowed @engineCtxParams | Out-Null } catch { Write-Log ('CheckShadowed 失败：' + $_.Exception.Message) }
-  if ($RepairScope) {
-    Write-Log '重建共享投影'
-    try { & $script:Engine -RepairSharedScope @engineCtxParams | Out-Null } catch { Write-Log ('RepairSharedScope 失败：' + $_.Exception.Message) }
-  }
-
-  # 6) 拉起 + 健康校验（不健康则回滚再起一次）
-  #    -OnDemand：宿主由调用方拉起，这里只读地探一次端口。
-  $health = $null
-  if (-not $OnDemand) {
-    Write-Log '拉起宿主'
-    try { & $script:Engine -Start @engineCtxParams | Out-Null } catch { Write-Log ('拉起失败：' + $_.Exception.Message) }
-  }
-  else { Write-Log '跳过拉起（-OnDemand：调用方负责）' }
-  $health = Test-HostHealthy
-  $portDesc = if ($script:HealthyPort) { [string]$script:HealthyPort } else { 'auth-url / 进程扫描 / -Status 的 resolvedPort' }
-  Write-Log ("健康校验（{0}，{1}s）= {2}" -f $portDesc, $HealthSec, $health)
-
-  if (-not $health -and $pnpmExit -eq 0) {
-    Write-Log '拉起后不健康 —— 回滚到快照并重起'
-    $rollbackOk = Restore-Snapshot
-    if (-not $OnDemand) {
-      try { & $script:Engine -Start @engineCtxParams | Out-Null } catch { Write-Log ('二次拉起失败：' + $_.Exception.Message) }
-    }
-    $health = Test-HostHealthy
-    Write-Log ("回滚后健康 = {0}（端口 {1}）" -f $health, $script:HealthyPort)
-  }
-
-  if ($pnpmExit -eq 0 -and $health -and -not $landedFail) {
-    Write-Log "安装完成：$Spec。启用/配置走 plugin_manager，不必再跑 pnpm。"
-  }
-  elseif ($landedFail) {
-    Write-Log '安装未落盘，已回滚；宿主仍会拉起。'
-  }
-  elseif ($pnpmExit -ne 0) {
-    Write-Log '安装未成功，已尝试回滚；宿主仍会拉起。'
-  }
-
-  $status = if ($pnpmExit -eq 0 -and $health -and -not $landedFail) { 'ok' } elseif ($pnpmExit -ne 0 -or $landedFail) { 'failed' } else { 'unhealthy' }
-  $result = [pscustomobject]@{
-    spec       = $Spec
-    package    = $pkgName
-    profile    = $Facts.profile
-    hostKind   = $Facts.hostKind
-    appRoot    = $Facts.appRoot
-    onDemand   = [bool]$OnDemand
-    sessionId  = $SessionId
-    status     = $status
-    pnpmExit   = $pnpmExit
-    landed     = $landed
-    rollbackOk = $rollbackOk
-    healthy    = $health
-    steps      = $steps
-    snapshot   = $snapDir
-    startedAt  = $startedAt
-    finishedAt = (Get-Date).ToString('o')
-    log        = $logPath
-  }
-  Write-Utf8FileAtomic -Path $resultPath -Text (($result | ConvertTo-Json -Depth 5) + "`n")
-  Write-Log "结果 $resultPath"
-
-  if ($TaskName) {
-    try { Unregister-ScheduledTask -TaskName $TaskName -Confirm:$false } catch { }
-  }
-}
+if ($status -eq 'aborted') { exit 2 }
+if ($status -ne 'ok') { exit 1 }
+exit 0

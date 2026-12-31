@@ -316,10 +316,10 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 走安全安装通道（§5.5.1），是 `plugin_manager` 的替代品：后者直接对运行中的 profile 调 pnpm。参数：`action`（必填）、
 `spec`、`bundle`、`healthSec`、`reason`、`profile`、`dshHome`、`stateDir`、`pwshPath`。
 
-- `status` / `plan` / `repair_scope` / `check_shadowed`：只读或单步修复，随时可调。
-- `install`：**长调用、前台执行**——`-Status` 判断宿主是否在跑 → `-Stop` → 脚本 `-OnDemand -Confirm`（快照、pnpm、落盘检查、查遮蔽、失败回滚）→ `-Start`。宿主在中间会停一次，当前会话会断。
+- `status` 和 `plan` 用于查看机器状态和安装计划。`repair_scope` 和 `check_shadowed` 可能更改安装树。
+- `install` 先预检，再通过外部进程完成停机、安装、核验和恢复。当前会话会断开。
 
-输出：`ok`、`action`、`state` ∈ `ok`/`failed`、`runId`、`reportFile`、`exitCode`、`summary`、`error`、`detail`（`install` 时 `detail.steps` 逐阶段列出 stop / install / start 的结果，`detail.report` 是脚本的机器可读报告）。
+安装工具返回的 `ok` 只说明交接成功。重启后按 `reportFile` 读取本次安装的最终结果和各阶段状态，见 §5.5。
 
 ### 5.2 `win_restart_status`
 
@@ -361,7 +361,13 @@ curl.exe -s --noproxy '*' http://127.0.0.1:<port>/dsh-restart-win/api/sessions
 装插件最容易踩的三个坑（都在本机真实发生过）：运行中 `pnpm add` 把宿主打断、pnpm 顺手清掉
 `<DSH_HOME>\profiles\node_modules`（宿主的共享投影，清掉之后 App 连基础包都 import 不到）、
 第三方插件把旧版 `@deepseek-ai/*` 提升进 profile 遮蔽 App 自带版本。这个脚本把「停机 → 装 →
-查遮蔽 → 拉起 → 健康校验」固定成一条链路，任一步失败就回滚快照。
+查遮蔽 → 拉起 → 健康校验」固定成一条链路。安装失败后尝试恢复已验证的基线。
+
+从 0.6.18 起，`-WhatIfPlan` 会检查单一根项目的 pnpm 9.0 格式锁。先看 `lock.issues` 和 `lock.repairs`，确认目标 home、profile 和来源。正式执行前会将校验器和恢复引擎保存在安装树外，确认宿主已停，再次读取清单、工作区、主锁、隐藏锁、安装布局和直接依赖。预检不会重写 profile。
+
+- 隐藏锁缺失、只有隐藏锁的 specifier 落后、或 hoisted 安装位置缺一项且归属唯一时，可以依照已核验的数据恢复。依赖图冲突、版本来源不明、待回滚的自更新都会阻止安装。
+- 对已自更新的 `dsh-remote`，仅当 npm 两份正式包、实装内容、依赖图和隔离冻结校验全部吻合时，才同步旧记录。需要联网、Node 随附的 npm tar 读取器和匹配的 pnpm。保留用户的更新模式，沿用工作区发布时间策略。其余插件的意外升降级需先查明来源。
+- 安装精确版本时会传入 `--save-exact`。核对请求目标、其余直接依赖和挂载结果。超时、残留旧包或回滚后宿主恢复均按安装失败处理。重启后查看报告的 `installed`、`lock.seal`、`healthy` 和 `rollbackOk`，再核对实际加载版本。若出现并发写入、无法确认写入者退出或恢复失败，保留快照并先核实现场。
 
 它**没有自己的路径知识**：引擎路径、安装根、profile、node、pnpm 全部由
 `dsh-restart-win -Status -Json` 给出（见 §8 的 `status.desktopApp` / `runtimeDir` / `pnpm` / `nodeExe`）。
@@ -393,13 +399,11 @@ DSH 自带的 `plugin_manager` 工具（`dsh-plugin-manager/tools`）直接调 p
 | --- | --- |
 | `status` | 只读：机器事实 + 活跃会话（等价 `-CensusOnly`） |
 | `plan` | 只读：给定 spec 的完整步骤（等价 `-WhatIfPlan`） |
-| `install` | 停宿主 → `-OnDemand` 安装 → 拉起；`detail.steps` 逐阶段回报 |
+| `install` | 预检并分离启动脚本，按返回的 `reportFile` 查最终状态 |
 | `repair_scope` | 重建共享投影（等价引擎 `-RepairSharedScope`） |
 | `check_shadowed` | 移走遮蔽基础包（等价引擎 `-CheckShadowed`） |
 
-分工是刻意划开的：**工具负责停机与拉起**，脚本用 `-OnDemand` 只做快照、pnpm、落盘检查、查遮蔽与回滚，
-所以脚本不会对已经停掉的宿主再 `-Stop` 一次（那会以非零码退出）。`install` 是长调用，宿主会在中间停一次，
-当前会话会断；`status` / `plan` / `check_shadowed` 随时可调，不改任何东西。
+工具使用 `-Detach`，由外部安装脚本负责停启。仅外部维护者已经停稳宿主时才使用 `-OnDemand`，此时由调用方负责启动和健康检查。
 
 `plugin_manager` 保持原样不动——这一步只是给 agent 一条明确的替代路径，观察一轮后再决定是否重定向。
 想在某个 profile 关掉它：`tools.install: false`。
@@ -647,7 +651,7 @@ App 重启后 pid 变了，旧结论一律作废。`401` 面永不被当作附�
 | `host.<hostKind>.out.log` / `.err.log` | 引擎 | 被拉起宿主的 stdout / stderr（追加 banner 后重定向）。按宿主形态分文件：桌面 App 会在整个生命周期里占着自己的日志句柄，共用一个名字会让另一侧的拉起失败 |
 | `dsh-restart.task.xml` | 引擎（`-RegisterTask`） | 计划任务定义，UTF-16LE 带 BOM（`schtasks` 的要求） |
 | `machine.json` | `scripts\dsh-config.ps1`（引擎参数 `-DesktopApp` 也会短路它） | 机器事实：`desktopApp` / `appRoot` / `runtimeDir` / `pnpm` / `nodeExe` / `profile` / `hostKind` / `dshHome`。引擎解析 DSH Desktop 可执行文件时**最先**读它；判定宿主形态（`-HostKind auto`）时它是**比启动档案更权威**的落盘事实 —— 冷启动（DSH 还没起来）靠它才不会把一台桌面版机器误判成 `web`；缺失或损坏则退回探测链，不影响启动 |
-| `dsh-plugin-install-<时间戳>.log` / `.json` / `.snapshot\` | `scripts\dsh-plugin-install.ps1` | 插件安装/修复的执行日志、机器可读结果、以及安装前的 `package.json` + `pnpm-lock.yaml` 快照（回滚依据） |
+| `dsh-plugin-install-<时间戳>.log` / `.json` / `.snapshot\` | `scripts\dsh-plugin-install.ps1` | 日志、报告、修复前原件 before、回滚基线 baseline、启动前核验结果 sealed 和独立恢复工具，请在本机妥善保管 |
 | `fallback\` | 引擎 | 上述日志 / 历史写失败时的第二落点 |
 | `runs\<runId>.pending.json` | 插件 | 分离任务的登记记录（动作、延迟、引擎脚本、pwsh 来源、宿主 pid、launcher pid） |
 | `runs\<runId>.request.json` | 插件 | 分离执行器的启动请求（delay、runId、execPath、完整 argv） |
@@ -798,7 +802,9 @@ CLI 直接跑（`dsh-restart-win -Start`）时每一行阶段输出都会实时�
 ## 15. 开发与测试
 
 ```powershell
-npm test                                  # node --check + 单测/契约测试
+npm ci --ignore-scripts
+npm test                                  # 单测、契约及锁检查
+pwsh -NoProfile -File test/probe-install-lock.ps1   # 隔离模拟宿主与 pnpm
 npm run probe                             # 慢探针：端口选面 / 残留壳 / 崩溃记录与 userData / 预算公式 / GUI 干净环境 / workspace v3 预检
 node test/parity.mjs                      # 把 docs/parity-matrix.md 的每一行断言成「有实现 + 有证据」
 pwsh -NoProfile -File scripts\check-encoding.ps1

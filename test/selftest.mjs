@@ -1675,7 +1675,7 @@ test('package.json carries the publish contract and is not private', () => {
     assert.equal(typeof manifest.dsh.compatibility.dsh, 'string');
     assert.equal(
         manifest.scripts.test,
-        'node test/selftest.mjs && node test/parity.mjs && node test/integration.mjs',
+        'node test/selftest.mjs && node test/parity.mjs && node test/integration.mjs && node --test test/profile-lock.test.mjs',
     );
     assert.ok(manifest.engines.node);
     assert.ok(manifest.files.includes('lib'));

@@ -92,7 +92,7 @@ function Assert-Notice {
   $extraOk  = $jsonOk -and ($null -ne $obj.extra) -and ((@($obj.extra.PSObject.Properties.Name) -join ',') -eq 'package,resultPath,logPath')
   $pkgOk    = if ($PackageIsNull) { $jsonOk -and ($null -eq $obj.extra.package) } else { $jsonOk -and ($obj.extra.package -eq $ExpectPackage) }
   $pathsOk  = $jsonOk -and ($obj.extra.resultPath -eq $resultPath) -and ($obj.extra.logPath -eq $logPath)
-  $sidOk    = $jsonOk -and ($obj.sessionId -eq 'probe-session-0001')
+  $sidOk    = $jsonOk -and ($obj.sessionId -eq 'session-probe-session-0001')
   $reasonOk = $jsonOk -and ($obj.reason -eq $ExpectReason)
 
   $checks = [ordered]@{
@@ -124,7 +124,7 @@ Invoke-NoticeWrite -SessionId 'probe-session-0001' -Reason 'installed dsh-fake@1
 Assert-Notice -Label 'run1 首次写入（文件原本不存在）' -ExpectPackage 'dsh-fake' -PackageIsNull $false -ExpectReason 'installed dsh-fake@1.0.0'
 
 # 第二次：pkgName 为空 → 走 Get-SpecPackageName 从 Spec 去前缀；同时覆盖已存在的文件（Move-Item -Force 路径）
-Invoke-NoticeWrite -SessionId 'probe-session-0001' -Reason 'installed @scope/fake@2.0.0' -pkgName $null -Spec '@scope/fake@2.0.0'
+Invoke-NoticeWrite -SessionId 'session-probe-session-0001' -Reason 'installed @scope/fake@2.0.0' -pkgName $null -Spec '@scope/fake@2.0.0'
 Assert-Notice -Label 'run2 覆盖写入 + pkgName 回落（Spec 去前缀）' -ExpectPackage '@scope/fake' -PackageIsNull $false -ExpectReason 'installed @scope/fake@2.0.0'
 
 # 第三次：既无 pkgName 也无 Spec → package 必须是 null（契约允许 string|null）

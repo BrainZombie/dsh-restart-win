@@ -283,7 +283,21 @@ The community desktop-host heap patch keeps `app.asar` but rewrites `/lib/main.j
 
 `-RepairSharedScope` (also run automatically before a desktop launch) rebuilds `<DSH_HOME>\profiles\node_modules` against the `sha256` manifest in `dsh/desktop-runtime.json` from either the asar or the unpacked layout. It compares file content, not just size, writes changed files atomically, and moves stale or extra files into a quarantine backup directory instead of deleting them. Missing sources, unreadable manifest entries or any write error fail closed; with `-DryRun` it reports the plan and makes no writes.
 
-## 5. The four tools
+## 5. Host tools
+
+### Safe plugin installation
+
+Start with `install_plugin` action `plan` or run a preview against the intended profile.
+
+```powershell
+pwsh -NoProfile -File .\scripts\dsh-plugin-install.ps1 -Profile web -Spec '@scope/example@1.2.3' -WhatIfPlan -Report .\plan.json
+```
+
+Review `lock.issues` and `lock.repairs`. The preview reads the profile without changing it. To install, use action `install` or replace `-WhatIfPlan` with `-Confirm -Detach` and give the run a fresh report path. Use `-Bundle` only when adding an entry to the profile's bundles. A successful handoff means the job launched. Check the **final report** after restart for `installed`, `lock.seal`, `rollbackOk` and `healthy`. An external caller that already stopped the host can use `-OnDemand` and must handle the subsequent start and health check itself.
+
+Version 0.6.18 checks single-importer pnpm v9 locks, direct package names, sources, versions, peer suffixes, installed locations and the hidden lock. The script copies its recovery tools outside the profile, checks that the host has stopped and repeats the inspection. It can reconstruct a missing mirror, correct a stale mirror specifier when the resolved graph matches, and restore an unambiguous missing hoist entry. Conflicting graphs and unexplained version differences block the install. A newer self-updated `dsh-remote` qualifies only after both public releases, package contents, the unchanged dependency graph and a frozen scratch lock have been verified. That path needs npm's tar reader, registry access and matching pnpm. It preserves the selected update mode and never disables pnpm release-age checks.
+
+The snapshot contains the original ledgers, a verified rollback baseline, and the final state before startup. Keep it private. When a writer cannot be stopped or later edits conflict, inspect the report and files before resuming. A timeout or successful rollback always leaves the requested installation unsuccessful. Check the actual plugin after restart. This guard runs only through this install channel.
 
 Every argument is whitelist-validated before it reaches an argv array (a shell string is never built); an invalid value returns an error instead of falling back to a default. Each tool can be switched off through `tools`.
 
@@ -716,7 +730,9 @@ So treat "not verified" as "not tried", not as "broken" — but do not make your
 ## 15. Development and tests
 
 ```powershell
-npm test                                  # node --check + unit / contract tests
+npm ci --ignore-scripts
+npm test                                  # unit, contract and lock tests
+pwsh -NoProfile -File test/probe-install-lock.ps1   # isolated installer, simulated host and pnpm
 npm run probe                             # slow probes: port face / stale shell / crash + userData / budget / clean GUI env / workspace v3 preflight
 node test/parity.mjs                      # asserts every docs/parity-matrix.md row has an implementation and evidence
 pwsh -NoProfile -File scripts\check-encoding.ps1
